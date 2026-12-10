@@ -489,8 +489,8 @@ chmod 755 "$APP" "$EXECUTABLE"
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
     codesign --force --sign - "$APP"
 elif [[ -n "$PROVISIONING_PROFILE" && -f "$PROVISIONING_PROFILE" ]]; then
-    ENTITLEMENTS_TMP=$(mktemp "/tmp/xscomic-ios-entitlements.XXXXXX.plist")
-    PROFILE_PLIST=$(mktemp "/tmp/xscomic-ios-profile.XXXXXX.plist")
+    ENTITLEMENTS_TMP=$(mktemp "/tmp/xscomic-ios-entitlements.XXXXXX")
+    PROFILE_PLIST=$(mktemp "/tmp/xscomic-ios-profile.XXXXXX")
     security cms -D -i "$PROVISIONING_PROFILE" > "$PROFILE_PLIST" 2>/dev/null
     TEAM_ID=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$PROFILE_PLIST")
     APP_ID_PREFIX=$(/usr/libexec/PlistBuddy -c "Print :ApplicationIdentifierPrefix:0" "$PROFILE_PLIST")
