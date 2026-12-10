@@ -8,7 +8,7 @@ bundle identifier.
 ## Current release identity
 
 - product: xsComic
-- version: `2.2.0` from [`../VERSION`](../VERSION)
+- version: `2.2.1` from [`../VERSION`](../VERSION)
 - minimum system: macOS 14 on Apple Silicon (`arm64` only)
 - executable: `ComicBookReader` (internal and intentionally stable)
 - default bundle identifier: `com.xscomic.app`

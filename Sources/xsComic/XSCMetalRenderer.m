@@ -278,16 +278,18 @@ static NSString * const kXSCMetalShaderSource = @""
         anchorInView:(CGPoint)anchorInView
               bounds:(CGRect)bounds {
     if (!_leftPage && !_rightPage) return NO;
-    if (_zoomMode == XSCZoomModeFit) {
-        _customScale = [self computeFitScaleForBounds:bounds];
-        _zoomMode = XSCZoomModeCustom;
-        _panOffset = CGPointZero;
-    }
-    CGFloat oldScale = _customScale;
+    CGFloat oldScale = (_zoomMode == XSCZoomModeFit)
+        ? [self computeFitScaleForBounds:bounds]
+        : _customScale;
     CGFloat safeFactor = fmax(0.05, factor);
     CGFloat newScale = fmin(kXSCMaxZoomScale, fmax(kXSCMinZoomScale, oldScale * safeFactor));
     if (fabs(newScale - oldScale) < 1e-5) {
         return NO;
+    }
+    if (_zoomMode == XSCZoomModeFit) {
+        _customScale = oldScale;
+        _zoomMode = XSCZoomModeCustom;
+        _panOffset = CGPointZero;
     }
 
     CGFloat dx = anchorInView.x - bounds.size.width * 0.5;

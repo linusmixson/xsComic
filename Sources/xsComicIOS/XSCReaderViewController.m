@@ -900,7 +900,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     if (bookChanged || model.currentIndex != _lastPageIndex) {
         _lastBookID = bookID;
         _lastPageIndex = model.currentIndex;
-        [_canvas resetPan];
+        [_canvas setFitMode];
     }
     NSURL *bookURL = model.book ? model.book.sourceURL : nil;
     if (bookChanged && bookURL) {

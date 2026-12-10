@@ -344,6 +344,7 @@ cat > "$APP/Info.plist" <<PLIST
     <key>DTSDKName</key><string>${SDK_NAME}${SDK_VERSION}</string>
     <key>DTXcode</key><string>$XCODE_NUM</string>
     <key>DTXcodeBuild</key><string>$XCODE_BUILD</string>
+    <key>CADisableMinimumFrameDurationOnPhone</key><true/>
     <key>ITSAppUsesNonExemptEncryption</key><false/>
     <key>LSRequiresIPhoneOS</key><true/>
     <key>MinimumOSVersion</key><string>17.0</string>
@@ -462,6 +463,12 @@ elif [[ -n "$PROVISIONING_PROFILE" && -f "$PROVISIONING_PROFILE" ]]; then
     TEAM_ID=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$PROFILE_PLIST")
     APP_ID_PREFIX=$(/usr/libexec/PlistBuddy -c "Print :ApplicationIdentifierPrefix:0" "$PROFILE_PLIST")
     GET_TASK_ALLOW=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:get-task-allow" "$PROFILE_PLIST" 2>/dev/null || echo "false")
+    BETA_REPORTS=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:beta-reports-active" "$PROFILE_PLIST" 2>/dev/null || echo "")
+    BETA_XML=""
+    if [[ "$BETA_REPORTS" == "true" ]]; then
+        BETA_XML="
+    <key>beta-reports-active</key><true/>"
+    fi
     cat > "$ENTITLEMENTS_TMP" <<ENT
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -469,11 +476,11 @@ elif [[ -n "$PROVISIONING_PROFILE" && -f "$PROVISIONING_PROFILE" ]]; then
 <dict>
     <key>application-identifier</key><string>${APP_ID_PREFIX}.${BUNDLE_ID}</string>
     <key>com.apple.developer.team-identifier</key><string>${TEAM_ID}</string>
-    <key>get-task-allow</key><${GET_TASK_ALLOW}/>
+    <key>get-task-allow</key><${GET_TASK_ALLOW}/>${BETA_XML}
 </dict>
 </plist>
 ENT
-    codesign --force --timestamp=none --entitlements "$ENTITLEMENTS_TMP" --sign "$SIGN_IDENTITY" "$APP"
+    codesign --force --timestamp --entitlements "$ENTITLEMENTS_TMP" --sign "$SIGN_IDENTITY" "$APP"
     rm -f "$ENTITLEMENTS_TMP" "$PROFILE_PLIST"
 else
     codesign --force --timestamp --sign "$SIGN_IDENTITY" "$APP"

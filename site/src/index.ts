@@ -3,9 +3,9 @@ interface Env {
 }
 
 const RELEASE = {
-  version: "2.2.0",
-  filename: "xsComic-2.2.0-arm64.dmg",
-  sha256: "e4933f7e87ffa514d5b78d88fcc7c95f83fe6b87000f4cd574a8f7cbf7c9089a",
+  version: "2.2.1",
+  filename: "xsComic-2.2.1-arm64.dmg",
+  sha256: "8b5095bc18ff6d000bb9780c959cf2833eeea1941b7fab65e110947b4a2cb6d7",
   githubUrl: "https://github.com/linusmixson/xsComic",
 } as const;
 

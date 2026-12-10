@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.2.1
+
+- fixed iOS pinch-to-zoom locking out swipe page turns after zooming (now snaps
+  cleanly back to Fit, resets to Fit on page turn, and allows edge-swiping past
+  zoomed edges);
+- overhauled iOS pinch & pan gesture handling with a VSync-paced 120 Hz
+  ProMotion `CADisplayLink`, unified 2-finger midpoint zoom + pan, smooth
+  double-tap zoom, and zoomed pan inertia;
+- added `beta-reports-active` entitlement extraction and secure timestamps in
+  `scripts/build-ios.sh` for TestFlight / App Store distribution builds.
+
 ## 2.2.0
 
 - added native iOS & iPadOS 17+ app (`Sources/xsComicIOS/`, `scripts/build-ios.sh`)
