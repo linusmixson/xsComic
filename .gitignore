@@ -15,6 +15,10 @@ DerivedData/
 # Local build and distribution products
 build/
 
+# Website Worker build artifacts and dependencies
+site/node_modules/
+site/.cloudflare/
+
 # Editor and tool state
 .codex/
 *.swp

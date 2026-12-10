@@ -45,10 +45,43 @@ static NSString * const kXSCRecentBookPathsKey = @"recentBookPaths";
 static NSString * const kXSCReadingDirectionKey = @"readingDirection";
 static NSString * const kXSCDirectionByPathKey = @"directionByPath";
 
+#if !TARGET_OS_OSX
+static NSString *XSCNormalizeIOSContainerPath(NSString *path) {
+    NSString *p = path;
+    if ([p hasPrefix:@"/private/var/"]) {
+        p = [@"/var/" stringByAppendingString:[p substringFromIndex:13]];
+    }
+    static NSString * const markers[] = {
+        @"/Containers/Data/Application/",
+        @"/Containers/Shared/AppGroup/",
+    };
+    static NSString * const tokens[] = {
+        @"app-container:/",
+        @"app-group:/",
+    };
+    for (size_t i = 0; i < 2; i++) {
+        NSRange r = [p rangeOfString:markers[i]];
+        if (r.location != NSNotFound) {
+            NSString *rest = [p substringFromIndex:NSMaxRange(r)];
+            NSRange slash = [rest rangeOfString:@"/"];
+            if (slash.location != NSNotFound) {
+                return [tokens[i] stringByAppendingString:[rest substringFromIndex:slash.location + 1]];
+            }
+        }
+    }
+    return p;
+}
+#endif
+
 static NSString * _Nullable XSCPersistenceKeyForURL(NSURL * _Nullable url) {
     if (!url) return nil;
     NSString *path = url.URLByStandardizingPath.path ?: url.path;
-    return (path.length > 0) ? path : nil;
+    if (path.length == 0) return nil;
+#if !TARGET_OS_OSX
+    return XSCNormalizeIOSContainerPath(path);
+#else
+    return path;
+#endif
 }
 
 /// Lightweight ARC-managed cancellation flag safe to share across GCD queues.
@@ -250,11 +283,44 @@ __attribute__((objc_direct_members))
     }
 }
 
-- (nullable NSNumber *)savedPageIndexForURL:(NSURL *)url __attribute__((objc_direct)) {
++ (nullable NSString *)persistenceKeyForURL:(NSURL *)url {
+    return XSCPersistenceKeyForURL(url);
+}
+
+- (nullable NSNumber *)savedPageIndexForURL:(NSURL *)url {
     NSString *key = XSCPersistenceKeyForURL(url);
     if (!key) return nil;
     [self ensurePersistenceLoaded];
     return _lastPageByPath[key];
+}
+
+- (void)migrateSavedStateFromKey:(NSString *)oldKey toURL:(NSURL *)newURL {
+    if (!_defaults || oldKey.length == 0) return;
+    NSString *newKey = XSCPersistenceKeyForURL(newURL);
+    if (!newKey || [oldKey isEqualToString:newKey]) return;
+    [self ensurePersistenceLoaded];
+
+    BOOL changed = NO;
+    NSNumber *oldPage = _lastPageByPath[oldKey];
+    if (oldPage) {
+        if (!_lastPageByPath[newKey]) {
+            _lastPageByPath[newKey] = oldPage;
+        }
+        [_lastPageByPath removeObjectForKey:oldKey];
+        changed = YES;
+    }
+    NSNumber *oldDir = _directionByPath[oldKey];
+    if (oldDir) {
+        if (!_directionByPath[newKey]) {
+            _directionByPath[newKey] = oldDir;
+        }
+        [_directionByPath removeObjectForKey:oldKey];
+        changed = YES;
+    }
+    if (changed) {
+        _stateDirty = YES;
+        [self flushSavedState];
+    }
 }
 
 - (nullable NSNumber *)savedDirectionForURL:(NSURL *)url __attribute__((objc_direct)) {
@@ -428,6 +494,25 @@ __attribute__((objc_direct_members))
 
 - (void)openURL:(NSURL *)url startAtEnd:(BOOL)startAtEnd {
     [self openURL:url startAtEnd:startAtEnd restoreSavedPage:NO];
+}
+
+- (void)closeBook {
+    [self flushSavedState];
+    _openGeneration += 1;
+    [_openCancelToken cancel];
+    _openCancelToken = nil;
+    [_adjacentLookupToken cancel];
+    _adjacentLookupToken = nil;
+    _adjacentLookupInFlight = NO;
+    [self clearPrewarmedVolumes];
+
+    self.book = nil;
+    self.currentIndex = 0;
+    self.consecutiveBackwardTurns = 0;
+    self.isLoading = NO;
+    self.errorMessage = nil;
+    [_imageStore resetKeepingBook:nil];
+    [self presentCurrentSpreadWithContinueAcrossVolumes:NO];
 }
 
 - (void)openURL:(NSURL *)url startAtEnd:(BOOL)startAtEnd restoreSavedPage:(BOOL)restoreSavedPage __attribute__((objc_direct)) {

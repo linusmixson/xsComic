@@ -15,6 +15,9 @@ NSErrorDomain const XSCArchiveErrorDomain = @"XSCArchiveErrorDomain";
 #ifndef XSC_ENABLE_LIBARCHIVE
 #define XSC_ENABLE_LIBARCHIVE 1
 #endif
+#ifndef XSC_VENDORED_LIBARCHIVE
+#define XSC_VENDORED_LIBARCHIVE 0
+#endif
 
 #pragma mark - Limits & Constants
 
@@ -55,8 +58,19 @@ static const int kArchiveEOF = 1;
 static const int kArchiveWarn = -20;
 
 extern struct archive *archive_read_new(void);
+#if XSC_VENDORED_LIBARCHIVE
+extern int archive_read_support_format_rar(struct archive *);
+extern int archive_read_support_format_rar5(struct archive *);
+extern int archive_read_support_format_7zip(struct archive *);
+extern int archive_read_support_format_tar(struct archive *);
+extern int archive_read_support_format_zip(struct archive *);
+extern int archive_read_support_filter_gzip(struct archive *);
+extern int archive_read_support_filter_bzip2(struct archive *);
+extern int archive_read_support_filter_xz(struct archive *);
+#else
 extern int archive_read_support_format_all(struct archive *);
 extern int archive_read_support_filter_all(struct archive *);
+#endif
 extern int archive_read_open_filename(struct archive *, const char *filename, size_t block_size);
 extern int archive_read_next_header(struct archive *, struct archive_entry **);
 extern ssize_t archive_read_data(struct archive *, void *, size_t);
@@ -1604,8 +1618,19 @@ fail:
     if (!a) {
         errCode = XSCArchiveErrorIOFailure; errMsg = @"Could not initialize archive reader."; goto fail;
     }
+#if XSC_VENDORED_LIBARCHIVE
+    archive_read_support_format_rar(a);
+    archive_read_support_format_rar5(a);
+    archive_read_support_format_7zip(a);
+    archive_read_support_format_tar(a);
+    archive_read_support_format_zip(a);
+    archive_read_support_filter_gzip(a);
+    archive_read_support_filter_bzip2(a);
+    archive_read_support_filter_xz(a);
+#else
     archive_read_support_format_all(a);
     archive_read_support_filter_all(a);
+#endif
 
     if (archive_read_open_filename(a, path, 65536) != kArchiveOK) {
         const char *msg = archive_error_string(a);

@@ -67,11 +67,20 @@ __attribute__((objc_direct_members))
 
 - (void)openURL:(NSURL *)url;
 - (void)openURL:(NSURL *)url startAtEnd:(BOOL)startAtEnd;
+/// Closes the active book, flushes saved reading state, and returns to the empty state.
+- (void)closeBook;
 
 /// Recently opened book URLs (most recent first), persisted in defaults.
 - (NSArray<NSURL *> *)recentBookURLs;
 /// Clears the persisted recent-books list (does not clear saved page positions).
 - (void)clearRecentBooks;
+/// Returns the canonical persistence key used for saved page/direction entries.
++ (nullable NSString *)persistenceKeyForURL:(NSURL *)url;
+/// Returns the saved 0-based page index for `url` if one has been recorded.
+- (nullable NSNumber *)savedPageIndexForURL:(NSURL *)url;
+/// Migrates saved page & direction state from a previous persistence key to `newURL`
+/// (used on iOS when a security-scoped bookmark resolves to a moved or renamed file).
+- (void)migrateSavedStateFromKey:(NSString *)oldKey toURL:(NSURL *)newURL;
 /// Flushes any pending debounced reading-position writes synchronously to defaults.
 - (void)flushSavedState;
 

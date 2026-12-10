@@ -167,6 +167,138 @@ static BOOL XSCProbeBGRAIsGrayscale(const uint8_t *base, size_t width, size_t he
     os_unfair_lock_unlock(&_purgeLock);
 }
 
+static CGImageRef _Nullable XSCCreateOrientedCGImageFromPage(XSCDecodedPage * _Nullable page) {
+    if (!page || !page.surface) return NULL;
+    if (![page pinNonVolatile]) return NULL;
+
+    IOSurfaceRef surf = page.surface;
+    if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) != KERN_SUCCESS) {
+        return NULL;
+    }
+
+    size_t w = page.pixelWidth;
+    size_t h = page.pixelHeight;
+    size_t bpr = IOSurfaceGetBytesPerRow(surf);
+    const void *base = IOSurfaceGetBaseAddress(surf);
+    if (!base || w == 0 || h == 0 || bpr == 0) {
+        IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+        return NULL;
+    }
+
+    CGColorSpaceRef cs = page.isGrayscale
+        ? (CGColorSpaceCreateWithName(kCGColorSpaceGenericGrayGamma2_2) ?: CGColorSpaceCreateDeviceGray())
+        : (CGColorSpaceCreateWithName(kCGColorSpaceSRGB) ?: CGColorSpaceCreateDeviceRGB());
+    size_t bpp = page.isGrayscale ? 8u : 32u;
+    CGBitmapInfo bmi = page.isGrayscale
+        ? (CGBitmapInfo)kCGImageAlphaNone
+        : ((CGBitmapInfo)kCGImageAlphaPremultipliedFirst | (CGBitmapInfo)kCGBitmapByteOrder32Little);
+
+    uint32_t orient = page.exifOrientation;
+    if (orient <= 1u || orient > 8u) {
+        NSData *pixelCopy = [NSData dataWithBytes:base length:bpr * h];
+        IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)pixelCopy);
+        CGImageRef img = provider
+            ? CGImageCreate(w, h, 8u, bpp, bpr, cs, bmi, provider, NULL, false, kCGRenderingIntentDefault)
+            : NULL;
+        if (provider) CGDataProviderRelease(provider);
+        CGColorSpaceRelease(cs);
+        return img;
+    }
+
+    CGDataProviderRef rawProv = CGDataProviderCreateWithData(NULL, base, bpr * h, NULL);
+    CGImageRef rawImg = rawProv
+        ? CGImageCreate(w, h, 8u, bpp, bpr, cs, bmi, rawProv, NULL, false, kCGRenderingIntentDefault)
+        : NULL;
+    if (rawProv) CGDataProviderRelease(rawProv);
+    if (!rawImg) {
+        IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+        CGColorSpaceRelease(cs);
+        return NULL;
+    }
+
+    BOOL swapsAxes = (orient >= 5u && orient <= 8u);
+    size_t ow = swapsAxes ? h : w;
+    size_t oh = swapsAxes ? w : h;
+    size_t outBpr = ow * (page.isGrayscale ? 1u : 4u);
+    CGContextRef ctx = CGBitmapContextCreate(NULL, ow, oh, 8u, outBpr, cs, bmi);
+    CGImageRef oriented = NULL;
+    if (ctx) {
+        CGAffineTransform t = CGAffineTransformIdentity;
+        switch (orient) {
+            case 2u: t = CGAffineTransformMake(-1,  0,  0,  1, (CGFloat)w, 0); break;
+            case 3u: t = CGAffineTransformMake(-1,  0,  0, -1, (CGFloat)w, (CGFloat)h); break;
+            case 4u: t = CGAffineTransformMake( 1,  0,  0, -1, 0,          (CGFloat)h); break;
+            case 5u: t = CGAffineTransformMake( 0, -1, -1,  0, (CGFloat)h, (CGFloat)w); break;
+            case 6u: t = CGAffineTransformMake( 0, -1,  1,  0, 0,          (CGFloat)w); break;
+            case 7u: t = CGAffineTransformMake( 0,  1,  1,  0, 0,          0); break;
+            case 8u: t = CGAffineTransformMake( 0,  1, -1,  0, (CGFloat)h, 0); break;
+            default: break;
+        }
+        CGContextConcatCTM(ctx, t);
+        CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), rawImg);
+        oriented = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+    }
+
+    CGImageRelease(rawImg);
+    IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+    CGColorSpaceRelease(cs);
+    return oriented;
+}
+
++ (nullable CGImageRef)newOrientedCGImageForLeftPage:(nullable XSCDecodedPage *)leftPage
+                                           rightPage:(nullable XSCDecodedPage *)rightPage {
+    if (!leftPage && !rightPage) return NULL;
+    if (leftPage && !rightPage) return XSCCreateOrientedCGImageFromPage(leftPage);
+    if (!leftPage && rightPage) return XSCCreateOrientedCGImageFromPage(rightPage);
+
+    CGImageRef leftCG = XSCCreateOrientedCGImageFromPage(leftPage);
+    CGImageRef rightCG = XSCCreateOrientedCGImageFromPage(rightPage);
+    if (!leftCG && !rightCG) return NULL;
+    if (!leftCG) return rightCG;
+    if (!rightCG) return leftCG;
+
+    size_t lw = CGImageGetWidth(leftCG), lh = CGImageGetHeight(leftCG);
+    size_t rw = CGImageGetWidth(rightCG), rh = CGImageGetHeight(rightCG);
+    size_t totalW = lw + rw;
+    size_t totalH = (lh > rh) ? lh : rh;
+
+    BOOL bothGray = (leftPage.isGrayscale && rightPage.isGrayscale);
+    CGColorSpaceRef cs = bothGray
+        ? (CGColorSpaceCreateWithName(kCGColorSpaceGenericGrayGamma2_2) ?: CGColorSpaceCreateDeviceGray())
+        : (CGColorSpaceCreateWithName(kCGColorSpaceSRGB) ?: CGColorSpaceCreateDeviceRGB());
+    CGBitmapInfo bmi = bothGray
+        ? (CGBitmapInfo)kCGImageAlphaNone
+        : ((CGBitmapInfo)kCGImageAlphaPremultipliedFirst | (CGBitmapInfo)kCGBitmapByteOrder32Little);
+    size_t outBpr = totalW * (bothGray ? 1u : 4u);
+
+    CGContextRef ctx = CGBitmapContextCreate(NULL, totalW, totalH, 8u, outBpr, cs, bmi);
+    CGImageRef spread = NULL;
+    if (ctx) {
+        if (lh != rh) {
+            if (bothGray) {
+                CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+            } else {
+                CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+            }
+            CGContextFillRect(ctx, CGRectMake(0, 0, (CGFloat)totalW, (CGFloat)totalH));
+        }
+        CGFloat leftY = floor(((CGFloat)totalH - (CGFloat)lh) * 0.5);
+        CGFloat rightY = floor(((CGFloat)totalH - (CGFloat)rh) * 0.5);
+        CGContextDrawImage(ctx, CGRectMake(0, leftY, (CGFloat)lw, (CGFloat)lh), leftCG);
+        CGContextDrawImage(ctx, CGRectMake((CGFloat)lw, rightY, (CGFloat)rw, (CGFloat)rh), rightCG);
+        spread = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+    }
+
+    CGColorSpaceRelease(cs);
+    CGImageRelease(leftCG);
+    CGImageRelease(rightCG);
+    return spread;
+}
+
 @end
 
 /*

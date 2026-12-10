@@ -27,6 +27,17 @@ SPDX identifier: `CC-BY-SA-4.0`.
 
 Attribution may be given as “xsComic contributors”.
 
+## Vendored third-party decoders (`Vendor/`)
+
+iOS builds statically link minimal read-only subsets of two permissively
+licensed C libraries so CBR (RAR4/RAR5) and CB7 (7z) archives work without
+linking private system libraries:
+
+- `Vendor/libarchive/` — minimal read-only subset of libarchive 3.8.11,
+  licensed under the 2-clause BSD license ([`Vendor/libarchive/COPYING`](Vendor/libarchive/COPYING));
+- `Vendor/liblzma/` — decoder-only subset of XZ Utils `liblzma` 5.8.5,
+  licensed under the 0BSD license ([`Vendor/liblzma/COPYING.0BSD`](Vendor/liblzma/COPYING.0BSD)).
+
 ## Branding: no license granted
 
 The licenses above do not apply to `Assets/`, the xsComic name or wordmark,

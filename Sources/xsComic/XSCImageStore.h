@@ -1,5 +1,6 @@
 #pragma once
 
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import "XSCArchive.h"
@@ -28,6 +29,11 @@ __attribute__((objc_direct_members))
 
 /// Marks the IOSurface volatile so the kernel can reclaim it under memory pressure (0 dirty footprint).
 - (void)markVolatile;
+
+/// Creates an EXIF-oriented CGImage for a single page or a seamless stitched two-page spread.
+/// Safe to call off the main thread. Caller owns the returned CGImageRef.
++ (nullable CGImageRef)newOrientedCGImageForLeftPage:(nullable XSCDecodedPage *)leftPage
+                                           rightPage:(nullable XSCDecodedPage *)rightPage CF_RETURNS_RETAINED;
 
 @end
 

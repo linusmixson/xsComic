@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.2.0
+
+- added native iOS & iPadOS 17+ app (`Sources/xsComicIOS/`, `scripts/build-ios.sh`)
+  sharing the Objective-C/Metal core (`XSCArchive`, `XSCImageStore`,
+  `XSCMetalRenderer`, `XSCReaderModel`);
+- vendored minimal read-only `libarchive` 3.8.11 (BSD-2-Clause) and decoder-only
+  `liblzma` 5.8.5 (0BSD) in `Vendor/` for App Store–safe CBR (RAR4/RAR5) and CB7
+  (7z) support on iOS with zero private dylib linkage;
+- added a folder-backed iOS Library with Series grouping (synced with
+  `Files → On My iPhone → xsComic`), lazy Page-1 cover thumbnails, reading
+  progress, container-UUID-safe last-page & direction persistence, and
+  press-and-hold Share sheet for pages and two-page spreads;
+- added the `xscomic.net` Cloudflare Worker + R2 release site in `site/`.
+
 ## 2.1.0
 
 - fixed CBZ/DEFLATE decoding for streams requiring multiple `libcompression`
