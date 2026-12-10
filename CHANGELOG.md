@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.1.0
+
+- fixed CBZ/DEFLATE decoding for streams requiring multiple `libcompression`
+  pumps, plus a prefetch-to-visible race and decoder fallbacks for grayscale /
+  unusual PNGs;
+- replaced Lanczos-3 downscaling with linear-light Radial EWA Gaussian
+  (`σ=0.55`) to cut halftone/screentone moiré and checkerboarding, and removed
+  the seam gap between pages in two-page spreads;
+- added per-book last-page and reading-direction resume, plus `File → Open
+  Recent`;
+- made the toolbar page counter directly editable (`⇧⌘G`), added auto-hiding
+  toolbar in full screen with `⌘F` toggle, trimmed `Edit` to `Copy` (`⌘C`) for
+  single pages or seamless two-page spreads, and added right-click copy on the
+  canvas;
+- cut cold image decode time nearly in half, made cached page lookups ~18×
+  faster, sped up the Metal fragment shader 1.2–1.6×, and shrank the stripped
+  `arm64` binary by 26% (~140 KB executable, ~192 KB `.app`).
+
 ## 2.0.0
 
 Apple Silicon (`arm64`, macOS 14+) rewrite in Objective-C, AppKit, and Metal:

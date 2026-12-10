@@ -1,13 +1,14 @@
 #pragma once
 
 #import <Foundation/Foundation.h>
-#import <IOSurface/IOSurface.h>
+#import <IOSurface/IOSurfaceRef.h>
 #import "XSCArchive.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
 /// Decoded page backed by a unified-memory IOSurface (either 8-bit Gray 'L008' or 32-bit 'BGRA').
 /// Off-screen cached pages are marked purgeableVolatile so macOS does not count them as dirty RAM.
+__attribute__((objc_direct_members))
 @interface XSCDecodedPage : NSObject
 
 @property (nonatomic, readonly) IOSurfaceRef surface;
@@ -31,6 +32,7 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 /// Bounded, purgeable, concurrent image decode store with a lock-protected synchronous cache-hit fast path.
+__attribute__((objc_direct_members))
 @interface XSCImageStore : NSObject
 
 @property (nonatomic, readonly) NSUInteger maxEntryCount;
@@ -38,7 +40,6 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) NSUInteger currentEntryCount;
 @property (nonatomic, readonly) NSUInteger currentByteCount;
 
-- (instancetype)init;
 - (instancetype)initWithMaxEntryCount:(NSUInteger)maxEntries maxByteBudget:(NSUInteger)maxBytes;
 
 /// Zero-hop synchronous cache lookup (~100 ns). Pins the returned page non-volatile.
@@ -63,6 +64,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Cancels pending prefetch work and clears cached entries for books other than `keepBook` (or all if nil).
 - (void)resetKeepingBook:(nullable XSCBook *)keepBook;
+
+/// Responds to system memory pressure (e.g. iOS UIApplicationDidReceiveMemoryWarningNotification)
+/// by marking cached surfaces volatile and trimming non-visible entries.
+- (void)handleMemoryWarning;
 
 @end
 

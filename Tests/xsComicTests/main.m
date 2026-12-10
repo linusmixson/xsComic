@@ -295,6 +295,8 @@ static BOOL runCommand(NSString *launchPath, NSArray<NSString *> *args) {
 @property (nonatomic, strong, nullable) XSCDecodedPage *lastRight;
 @property (nonatomic) BOOL lastShowEmpty;
 @property (nonatomic) BOOL lastLoading;
+@property (nonatomic, copy, nullable) NSString *lastStatus;
+@property (nonatomic) NSUInteger unreadableCount;
 @end
 
 @implementation TestReaderDelegate
@@ -309,12 +311,15 @@ static BOOL runCommand(NSString *launchPath, NSArray<NSString *> *args) {
           isLoading:(BOOL)isLoading
          statusText:(NSString *)statusText {
     (void)model;
-    (void)statusText;
     self.displayUpdates++;
     self.lastLeft = leftPage;
     self.lastRight = rightPage;
     self.lastShowEmpty = showEmptyCTA;
     self.lastLoading = isLoading;
+    self.lastStatus = statusText;
+    if ([statusText isEqualToString:@"Unreadable Image"]) {
+        self.unreadableCount++;
+    }
 }
 @end
 
@@ -367,16 +372,26 @@ static void testCBZStoreDeflateZip64Security(NSString *tmpDir, NSData *png1, NSD
     XSC_ASSERT([d0 isEqualToData:png1], "STORE payload matches byte-for-byte");
     XSC_ASSERT([d1 isEqualToData:png2], "DEFLATE payload matches byte-for-byte");
 
-    // 2. Zip64
+    // 2. Zip64 + multi-call high-ratio DEFLATE (> 512 KiB low-entropy payload)
+    NSMutableData *highRatioPayload = [NSMutableData dataWithLength:1024 * 1024];
+    uint8_t *hrBytes = (uint8_t *)highRatioPayload.mutableBytes;
+    for (size_t i = 0; i < highRatioPayload.length; i++) {
+        hrBytes[i] = (uint8_t)((i * 31 + (i >> 7)) & 0xFF);
+    }
     NSString *z64Path = [tmpDir stringByAppendingPathComponent:@"zip64.cbz"];
     TestZipEntry z64Entries[] = {
         { "001.png", png1, YES, NO, 0 },
         { "002.png", png2, NO, NO, 0 },
+        { "003.png", highRatioPayload, YES, NO, 0 },
     };
-    XSC_ASSERT(writeTestZIP(z64Path, z64Entries, 2, YES), "write zip64.cbz");
+    XSC_ASSERT(writeTestZIP(z64Path, z64Entries, 3, YES), "write zip64.cbz");
     XSCBook *z64Book = [XSCBook openURL:[NSURL fileURLWithPath:z64Path] cancelFlag:NULL error:&err];
-    XSC_ASSERT(z64Book != nil && z64Book.pageCount == 2, "open zip64.cbz failed: %s", err.localizedDescription.UTF8String ?: "");
+    XSC_ASSERT(z64Book != nil && z64Book.pageCount == 3, "open zip64.cbz failed: %s", err.localizedDescription.UTF8String ?: "");
     XSC_ASSERT([[z64Book copyPageDataAtIndex:0 error:&err] isEqualToData:png1], "Zip64 DEFLATE read matches");
+    NSData *hrOut = [z64Book copyPageDataAtIndex:2 error:&err];
+    XSC_ASSERT([hrOut isEqualToData:highRatioPayload],
+               "multi-call high-ratio DEFLATE matches byte-for-byte (err=%s)",
+               err.localizedDescription.UTF8String ?: "none");
 
     // 3. Path traversal rejected
     NSString *travPath = [tmpDir stringByAppendingPathComponent:@"traversal.cbz"];
@@ -534,6 +549,96 @@ static void testReaderModelAndPredictor(NSString *tmpDir, NSData *png1) {
     NSArray<NSNumber *> *rtlVis = model.visualPageIndices;
     XSC_ASSERT(rtlVis.count == 2 && rtlVis[0].unsignedIntegerValue > rtlVis[1].unsignedIntegerValue,
                "RTL double visual order is reversed (right page on left)");
+
+    // Reading-position resume + Recent Books persistence (isolated NSUserDefaults suite)
+    NSString *suiteName = [NSString stringWithFormat:@"com.xscomic.tests.%@", [NSUUID UUID].UUIDString];
+    NSUserDefaults *testDefaults = [[NSUserDefaults alloc] initWithSuiteName:suiteName];
+    [testDefaults removePersistentDomainForName:suiteName];
+
+    NSString *cbz2 = [tmpDir stringByAppendingPathComponent:@"nav2.cbz"];
+    writeTestZIP(cbz2, entries, 6, NO);
+    NSURL *url1 = [NSURL fileURLWithPath:cbz];
+    NSURL *url2 = [NSURL fileURLWithPath:cbz2];
+
+    XSCReaderModel *m1 = [[XSCReaderModel alloc] initWithImageStore:[[XSCImageStore alloc] init]
+                                                           defaults:testDefaults];
+    [m1 openURL:url1];
+    deadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+    while (m1.book == nil && [deadline timeIntervalSinceNow] > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
+    }
+    XSC_ASSERT([m1 jumpToOneBasedPageNumber:4], "jump to page 4 before exit");
+    XSC_ASSERT(m1.currentIndex == 3, "index is 3 on page 4");
+    [m1 toggleDirection]; // nav.cbz -> RTL
+    XSC_ASSERT(m1.direction == XSCReadingDirectionRTL, "nav.cbz toggled to RTL");
+    [m1 openURL:url2];
+    deadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+    while ((m1.book == nil || ![m1.book.displayTitle isEqualToString:@"nav2.cbz"]) && [deadline timeIntervalSinceNow] > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
+    }
+    XSC_ASSERT(m1.direction == XSCReadingDirectionRTL, "new book nav2.cbz inherits last-used RTL direction");
+    [m1 toggleDirection]; // nav2.cbz -> LTR (global last-used is now LTR, nav.cbz remains RTL)
+    [m1 flushSavedState];
+
+    // Simulate fresh app launch with a brand-new XSCReaderModel reading the same defaults
+    XSCReaderModel *m2 = [[XSCReaderModel alloc] initWithImageStore:[[XSCImageStore alloc] init]
+                                                           defaults:testDefaults];
+    XSC_ASSERT(m2.direction == XSCReadingDirectionLTR, "relaunch starts with last-used global direction (LTR)");
+    NSArray<NSURL *> *recents = [m2 recentBookURLs];
+    XSC_ASSERT(recents.count == 2
+               && [recents[0].lastPathComponent isEqualToString:@"nav2.cbz"]
+               && [recents[1].lastPathComponent isEqualToString:@"nav.cbz"],
+               "recentBookURLs preserves MRU order across relaunch");
+
+    [m2 openURL:url1];
+    deadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+    while (m2.book == nil && [deadline timeIntervalSinceNow] > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
+    }
+    XSC_ASSERT(m2.currentIndex == 3, "reopening nav.cbz resumes at saved page index 3 (got %lu)",
+               (unsigned long)m2.currentIndex);
+    XSC_ASSERT(m2.direction == XSCReadingDirectionRTL,
+               "reopening nav.cbz restores its saved per-comic RTL direction");
+    NSArray<NSURL *> *recentsAfterReopen = [m2 recentBookURLs];
+    XSC_ASSERT(recentsAfterReopen.count == 2
+               && [recentsAfterReopen[0].lastPathComponent isEqualToString:@"nav.cbz"],
+               "reopening promotes nav.cbz to top of recents without duplicates");
+
+    // Adjacent-volume style openURL:startAtEnd: ignores saved position & keeps current direction
+    [m2 openURL:url2 startAtEnd:NO];
+    deadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+    while (m2.isLoading && [deadline timeIntervalSinceNow] > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
+    }
+    XSC_ASSERT(m2.currentIndex == 0, "openURL:startAtEnd:NO starts at page 0");
+    XSC_ASSERT(m2.direction == XSCReadingDirectionRTL,
+               "adjacent-volume crossing keeps active RTL direction");
+
+    // Re-open nav.cbz, re-save page 4, clear recents, and verify saved page + RTL still persist
+    [m2 openURL:url1];
+    deadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+    while (m2.isLoading && [deadline timeIntervalSinceNow] > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
+    }
+    [m2 jumpToOneBasedPageNumber:4];
+    [m2 flushSavedState];
+    [m2 clearRecentBooks];
+    XSC_ASSERT([m2 recentBookURLs].count == 0, "clearRecentBooks empties recent list");
+
+    // Double-page resume aligns odd saved index (3 -> 2) and remembers global RTL
+    XSCReaderModel *m3 = [[XSCReaderModel alloc] initWithImageStore:[[XSCImageStore alloc] init]
+                                                           defaults:testDefaults];
+    XSC_ASSERT(m3.direction == XSCReadingDirectionRTL, "relaunch remembers last-used global RTL direction");
+    [m3 togglePageMode];
+    [m3 openURL:url1];
+    deadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+    while (m3.book == nil && [deadline timeIntervalSinceNow] > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
+    }
+    XSC_ASSERT(m3.currentIndex == 2, "double-page resume aligns saved odd index 3 to 2 (got %lu)",
+               (unsigned long)m3.currentIndex);
+
+    [testDefaults removePersistentDomainForName:suiteName];
 }
 
 static void testImageStoreCachePurgeableGrayGIF(NSString *tmpDir) {
@@ -626,6 +731,52 @@ static void testImageStoreCachePurgeableGrayGIF(NSString *tmpDir) {
     // resetKeepingBook
     [store resetKeepingBook:nil];
     XSC_ASSERT(store.currentEntryCount == 0, "resetKeepingBook:nil clears cache");
+
+    // True 1-channel monochrome PNG decode + prefetch-to-visible promotion race
+    CGColorSpaceRef monoCS = CGColorSpaceCreateDeviceGray();
+    uint8_t *monoBuf = calloc(1024 * 1024, 1);
+    for (size_t i = 0; i < 1024 * 1024; i++) monoBuf[i] = (uint8_t)(i & 0xFF);
+    CGContextRef monoCtx = CGBitmapContextCreate(monoBuf, 1024, 1024, 8, 1024, monoCS, (CGBitmapInfo)kCGImageAlphaNone);
+    CGImageRef monoCG = CGBitmapContextCreateImage(monoCtx);
+    NSMutableData *monoPng = [NSMutableData data];
+    CGImageDestinationRef monoDst = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)monoPng, (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL);
+    CGImageDestinationAddImage(monoDst, monoCG, NULL);
+    CGImageDestinationFinalize(monoDst);
+    CFRelease(monoDst);
+    CGImageRelease(monoCG);
+    CGContextRelease(monoCtx);
+    CGColorSpaceRelease(monoCS);
+    free(monoBuf);
+
+    NSString *raceDir = [tmpDir stringByAppendingPathComponent:@"prefetch_race"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:raceDir withIntermediateDirectories:YES attributes:nil error:nil];
+    for (int i = 0; i < 12; i++) {
+        [monoPng writeToFile:[raceDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%03d.png", i]]
+                  atomically:YES];
+    }
+
+    XSCImageStore *raceStore = [[XSCImageStore alloc] init];
+    XSCReaderModel *raceModel = [[XSCReaderModel alloc] initWithImageStore:raceStore];
+    TestReaderDelegate *raceDel = [[TestReaderDelegate alloc] init];
+    raceModel.delegate = raceDel;
+    [raceModel openURL:[NSURL fileURLWithPath:raceDir]];
+    deadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+    while (raceModel.book == nil && [deadline timeIntervalSinceNow] > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.002]];
+    }
+    for (int i = 1; i <= 8; i++) {
+        [raceModel goForwardContinueAcrossVolumes:NO];
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.004]];
+    }
+    deadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+    while ((raceDel.lastLeft == nil || raceModel.currentIndex != 8) && [deadline timeIntervalSinceNow] > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
+    }
+    XSC_ASSERT(raceDel.unreadableCount == 0, "rapid page turns over in-flight prefetches never report Unreadable Image (got %lu)",
+               (unsigned long)raceDel.unreadableCount);
+    XSC_ASSERT(raceDel.lastLeft != nil && raceDel.lastLeft.isGrayscale,
+               "true monochrome PNG decodes to Gray8 cleanly after rapid turns");
 }
 
 // MARK: - Benchmarks

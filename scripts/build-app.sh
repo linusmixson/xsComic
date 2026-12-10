@@ -183,7 +183,7 @@ LINK_FLAGS=(
 )
 
 if [[ "$CONFIGURATION" == release ]]; then
-    CLANG_FLAGS+=(-Oz -flto -fvisibility=hidden -fno-exceptions -fno-objc-exceptions)
+    CLANG_FLAGS+=(-Oz -flto -fvisibility=hidden -fno-exceptions -fno-objc-exceptions -DXSC_COMPACT_PROTOCOLS=1)
 else
     CLANG_FLAGS+=(-O0 -g)
 fi

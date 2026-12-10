@@ -1,5 +1,7 @@
 #import "XSCReaderModel.h"
+#if TARGET_OS_OSX
 #import <AppKit/AppKit.h>
+#endif
 #include <stdatomic.h>
 
 /*
@@ -34,8 +36,23 @@
 static const NSUInteger kXSCForwardPrefetchCount = 8;
 static const NSUInteger kXSCBackwardBufferCount = 2;
 static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
+static const uint64_t kXSCStateFlushDebounceNsec = 400ULL * NSEC_PER_MSEC;
+static const NSUInteger kXSCMaxSavedPositions = 200;
+static const NSUInteger kXSCMaxRecentBooks = 12;
+
+static NSString * const kXSCLastPageByPathKey = @"lastPageByPath";
+static NSString * const kXSCRecentBookPathsKey = @"recentBookPaths";
+static NSString * const kXSCReadingDirectionKey = @"readingDirection";
+static NSString * const kXSCDirectionByPathKey = @"directionByPath";
+
+static NSString * _Nullable XSCPersistenceKeyForURL(NSURL * _Nullable url) {
+    if (!url) return nil;
+    NSString *path = url.URLByStandardizingPath.path ?: url.path;
+    return (path.length > 0) ? path : nil;
+}
 
 /// Lightweight ARC-managed cancellation flag safe to share across GCD queues.
+__attribute__((objc_direct_members))
 @interface XSCCancelToken : NSObject {
     _Atomic(bool) _flag;
 }
@@ -99,6 +116,15 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
     // Guards against duplicate on-demand adjacent lookups on repeated boundary presses.
     BOOL _adjacentLookupInFlight;
     XSCCancelToken *_adjacentLookupToken;
+
+    // Lightweight reading-position, direction & recent-books persistence (NSUserDefaults).
+    NSUserDefaults *_defaults;
+    NSMutableDictionary<NSString *, NSNumber *> *_lastPageByPath;
+    NSMutableDictionary<NSString *, NSNumber *> *_directionByPath;
+    NSMutableArray<NSString *> *_recentBookPaths;
+    BOOL _persistenceLoaded;
+    BOOL _stateDirty;
+    uint64_t _flushGeneration;
 }
 
 - (instancetype)init {
@@ -106,20 +132,204 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
 }
 
 - (instancetype)initWithImageStore:(XSCImageStore *)imageStore {
+#if TARGET_OS_OSX
+    NSUserDefaults *defaults = (NSApp != nil) ? [NSUserDefaults standardUserDefaults] : nil;
+#else
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+#endif
+    return [self initWithImageStore:imageStore defaults:defaults];
+}
+
+- (instancetype)initWithImageStore:(XSCImageStore *)imageStore
+                          defaults:(nullable NSUserDefaults *)defaults {
     self = [super init];
     if (self) {
         _imageStore = imageStore;
-        _direction = XSCReadingDirectionLTR;
+        _defaults = defaults;
+        XSCReadingDirection savedDir = XSCReadingDirectionLTR;
+        if (defaults) {
+            id rawDir = [defaults objectForKey:kXSCReadingDirectionKey];
+            if ([rawDir isKindOfClass:[NSNumber class]] &&
+                [(NSNumber *)rawDir integerValue] == XSCReadingDirectionRTL) {
+                savedDir = XSCReadingDirectionRTL;
+            }
+        }
+        _direction = savedDir;
         _pageMode = XSCPageModeSingle;
     }
     return self;
 }
 
 - (void)dealloc {
+    [self flushSavedState];
     [_openCancelToken cancel];
     [_prewarmNextToken cancel];
     [_prewarmPrevToken cancel];
     [_adjacentLookupToken cancel];
+}
+
+#pragma mark - Reading Position & Recent Books Persistence
+
+- (void)ensurePersistenceLoaded __attribute__((objc_direct)) {
+    if (_persistenceLoaded) return;
+    _persistenceLoaded = YES;
+    _lastPageByPath = [NSMutableDictionary dictionary];
+    _directionByPath = [NSMutableDictionary dictionary];
+    _recentBookPaths = [NSMutableArray array];
+    if (!_defaults) return;
+
+    NSDictionary *savedPages = [_defaults dictionaryForKey:kXSCLastPageByPathKey];
+    if ([savedPages isKindOfClass:[NSDictionary class]]) {
+        [savedPages enumerateKeysAndObjectsUsingBlock:^(id key, id obj, BOOL *stop) {
+            (void)stop;
+            if ([key isKindOfClass:[NSString class]] && [obj isKindOfClass:[NSNumber class]]) {
+                self->_lastPageByPath[(NSString *)key] = (NSNumber *)obj;
+            }
+        }];
+    }
+
+    NSDictionary *savedDirs = [_defaults dictionaryForKey:kXSCDirectionByPathKey];
+    if ([savedDirs isKindOfClass:[NSDictionary class]]) {
+        [savedDirs enumerateKeysAndObjectsUsingBlock:^(id key, id obj, BOOL *stop) {
+            (void)stop;
+            if ([key isKindOfClass:[NSString class]] && [obj isKindOfClass:[NSNumber class]]) {
+                NSInteger v = [(NSNumber *)obj integerValue];
+                if (v == XSCReadingDirectionLTR || v == XSCReadingDirectionRTL) {
+                    self->_directionByPath[(NSString *)key] = @(v);
+                }
+            }
+        }];
+    }
+
+    NSArray *savedRecents = [_defaults arrayForKey:kXSCRecentBookPathsKey];
+    if ([savedRecents isKindOfClass:[NSArray class]]) {
+        for (id item in savedRecents) {
+            if ([item isKindOfClass:[NSString class]] && ((NSString *)item).length > 0) {
+                if (![_recentBookPaths containsObject:item]) {
+                    [_recentBookPaths addObject:(NSString *)item];
+                    if (_recentBookPaths.count >= kXSCMaxRecentBooks) break;
+                }
+            }
+        }
+    }
+}
+
+- (void)scheduleDebouncedFlush __attribute__((objc_direct)) {
+    _stateDirty = YES;
+    _flushGeneration += 1;
+    uint64_t expectedGen = _flushGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)kXSCStateFlushDebounceNsec),
+                   dispatch_get_main_queue(), ^{
+        XSCReaderModel *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_flushGeneration != expectedGen) return;
+        [strongSelf flushSavedState];
+    });
+}
+
+- (void)trimDictionary:(NSMutableDictionary<NSString *, NSNumber *> *)dict keepingKey:(NSString *)keepKey __attribute__((objc_direct)) {
+    if (dict.count <= kXSCMaxSavedPositions) return;
+    NSSet<NSString *> *recentSet = [NSSet setWithArray:_recentBookPaths];
+    NSString *victim = nil;
+    for (NSString *candidate in dict) {
+        if (![candidate isEqualToString:keepKey] && ![recentSet containsObject:candidate]) {
+            victim = candidate;
+            break;
+        }
+    }
+    if (!victim) {
+        for (NSString *candidate in dict) {
+            if (![candidate isEqualToString:keepKey]) {
+                victim = candidate;
+                break;
+            }
+        }
+    }
+    if (victim) {
+        [dict removeObjectForKey:victim];
+    }
+}
+
+- (nullable NSNumber *)savedPageIndexForURL:(NSURL *)url __attribute__((objc_direct)) {
+    NSString *key = XSCPersistenceKeyForURL(url);
+    if (!key) return nil;
+    [self ensurePersistenceLoaded];
+    return _lastPageByPath[key];
+}
+
+- (nullable NSNumber *)savedDirectionForURL:(NSURL *)url __attribute__((objc_direct)) {
+    NSString *key = XSCPersistenceKeyForURL(url);
+    if (!key) return nil;
+    [self ensurePersistenceLoaded];
+    return _directionByPath[key];
+}
+
+- (void)recordCurrentPageDebounced __attribute__((objc_direct)) {
+    if (!_defaults || !self.book) return;
+    NSString *key = XSCPersistenceKeyForURL(self.book.sourceURL);
+    if (!key) return;
+    [self ensurePersistenceLoaded];
+
+    NSNumber *val = @(self.currentIndex);
+    if ([_lastPageByPath[key] isEqualToNumber:val]) return;
+
+    _lastPageByPath[key] = val;
+    [self trimDictionary:_lastPageByPath keepingKey:key];
+    [self scheduleDebouncedFlush];
+}
+
+- (void)recordCurrentDirectionDebounced __attribute__((objc_direct)) {
+    if (!_defaults) return;
+    [self ensurePersistenceLoaded];
+    if (self.book) {
+        NSString *key = XSCPersistenceKeyForURL(self.book.sourceURL);
+        if (key) {
+            _directionByPath[key] = @(self.direction);
+            [self trimDictionary:_directionByPath keepingKey:key];
+        }
+    }
+    [self scheduleDebouncedFlush];
+}
+
+- (void)recordRecentBookURL:(NSURL *)url __attribute__((objc_direct)) {
+    if (!_defaults) return;
+    NSString *key = XSCPersistenceKeyForURL(url);
+    if (!key) return;
+    [self ensurePersistenceLoaded];
+
+    [_recentBookPaths removeObject:key];
+    [_recentBookPaths insertObject:key atIndex:0];
+    while (_recentBookPaths.count > kXSCMaxRecentBooks) {
+        [_recentBookPaths removeLastObject];
+    }
+    _stateDirty = YES;
+}
+
+- (NSArray<NSURL *> *)recentBookURLs {
+    [self ensurePersistenceLoaded];
+    NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:_recentBookPaths.count];
+    for (NSString *path in _recentBookPaths) {
+        NSURL *u = [NSURL fileURLWithPath:path];
+        if (u) [urls addObject:u];
+    }
+    return urls;
+}
+
+- (void)clearRecentBooks {
+    [self ensurePersistenceLoaded];
+    if (_recentBookPaths.count == 0) return;
+    [_recentBookPaths removeAllObjects];
+    _stateDirty = YES;
+    [self flushSavedState];
+}
+
+- (void)flushSavedState {
+    if (!_defaults || !_stateDirty) return;
+    _stateDirty = NO;
+    [_defaults setObject:[_lastPageByPath copy] forKey:kXSCLastPageByPathKey];
+    [_defaults setObject:[_directionByPath copy] forKey:kXSCDirectionByPathKey];
+    [_defaults setObject:[_recentBookPaths copy] forKey:kXSCRecentBookPathsKey];
+    [_defaults setInteger:self.direction forKey:kXSCReadingDirectionKey];
 }
 
 - (void)setDelegate:(id<XSCReaderModelDelegate>)delegate {
@@ -131,7 +341,7 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
 
 #pragma mark - Derived Geometry & Indicators
 
-- (NSUInteger)step {
+- (NSUInteger)step __attribute__((objc_direct)) {
     return (self.pageMode == XSCPageModeDouble) ? 2 : 1;
 }
 
@@ -213,10 +423,14 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
 #pragma mark - Opening & Replacing Books
 
 - (void)openURL:(NSURL *)url {
-    [self openURL:url startAtEnd:NO];
+    [self openURL:url startAtEnd:NO restoreSavedPage:YES];
 }
 
 - (void)openURL:(NSURL *)url startAtEnd:(BOOL)startAtEnd {
+    [self openURL:url startAtEnd:startAtEnd restoreSavedPage:NO];
+}
+
+- (void)openURL:(NSURL *)url startAtEnd:(BOOL)startAtEnd restoreSavedPage:(BOOL)restoreSavedPage __attribute__((objc_direct)) {
     if (!url) return;
 
     _openGeneration += 1;
@@ -239,13 +453,14 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
     self.errorMessage = nil;
 
     // Notify delegate so toolbar/loading UI updates immediately.
-    [self.delegate readerModelDidUpdateState:self];
-    [self.delegate readerModel:self
-               displayLeftPage:_displayedLeftPage
-                     rightPage:_displayedRightPage
-                  showEmptyCTA:NO
-                     isLoading:YES
-                    statusText:@"Opening book\u2026"];
+    id<XSCReaderModelDelegate> delegate = self.delegate;
+    [delegate readerModelDidUpdateState:self];
+    [delegate readerModel:self
+          displayLeftPage:_displayedLeftPage
+                rightPage:_displayedRightPage
+             showEmptyCTA:NO
+                isLoading:YES
+               statusText:@"Opening book\u2026"];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
@@ -269,7 +484,8 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
 
             [self commitLoadedBook:loaded
                         startAtEnd:startAtEnd
-                      keepInCache:NO
+                  restoreSavedPage:restoreSavedPage
+                       keepInCache:NO
              continueAcrossVolumes:NO];
         });
     });
@@ -277,8 +493,9 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
 
 - (void)commitLoadedBook:(XSCBook *)loaded
               startAtEnd:(BOOL)startAtEnd
-            keepInCache:(BOOL)keepInCache
-   continueAcrossVolumes:(BOOL)continueAcrossVolumes {
+        restoreSavedPage:(BOOL)restoreSavedPage
+             keepInCache:(BOOL)keepInCache
+   continueAcrossVolumes:(BOOL)continueAcrossVolumes __attribute__((objc_direct)) {
     [self.imageStore resetKeepingBook:(keepInCache ? loaded : nil)];
 
     self.book = loaded;
@@ -286,23 +503,52 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
     self.isLoading = NO;
     self.consecutiveBackwardTurns = 0;
 
-    if (startAtEnd && loaded.pageCount > 0) {
-        NSUInteger lastIndex = loaded.pageCount - 1;
+    if (loaded.pageCount > 0) {
         NSUInteger step = [self step];
-        self.currentIndex = lastIndex - (lastIndex % step);
+        if (startAtEnd) {
+            NSUInteger lastIndex = loaded.pageCount - 1;
+            self.currentIndex = lastIndex - (lastIndex % step);
+        } else if (restoreSavedPage) {
+            NSNumber *saved = [self savedPageIndexForURL:loaded.sourceURL];
+            NSUInteger idx = saved ? MIN(saved.unsignedIntegerValue, loaded.pageCount - 1) : 0;
+            self.currentIndex = idx - (idx % step);
+        } else {
+            self.currentIndex = 0;
+        }
     } else {
         self.currentIndex = 0;
     }
 
+    if (restoreSavedPage) {
+        NSNumber *savedDir = [self savedDirectionForURL:loaded.sourceURL];
+        if (savedDir) {
+            self.direction = (savedDir.integerValue == XSCReadingDirectionRTL)
+                ? XSCReadingDirectionRTL
+                : XSCReadingDirectionLTR;
+        }
+    }
+
+    [self recordRecentBookURL:loaded.sourceURL];
+    [self recordCurrentPageDebounced];
+    [self recordCurrentDirectionDebounced];
+
     [self presentCurrentSpreadWithContinueAcrossVolumes:continueAcrossVolumes];
 
-    // Defer recent-document bookkeeping past the first rendered frame (skip in headless tests).
+    // Defer disk/recent-document bookkeeping past the first rendered frame.
+#if TARGET_OS_OSX
     NSURL *sourceURL = loaded.sourceURL;
+#endif
     uint64_t generation = _openGeneration;
+    __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (generation == self->_openGeneration && sourceURL && NSApp != nil) {
+        XSCReaderModel *strongSelf = weakSelf;
+        if (!strongSelf || generation != strongSelf->_openGeneration) return;
+        [strongSelf flushSavedState];
+#if TARGET_OS_OSX
+        if (sourceURL && NSApp != nil) {
             [[NSDocumentController sharedDocumentController] noteNewRecentDocumentURL:sourceURL];
         }
+#endif
     });
 }
 
@@ -328,6 +574,7 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
     if (self.currentIndex + step < book.pageCount) {
         self.currentIndex = MIN(self.currentIndex + step, book.pageCount - 1);
         self.consecutiveBackwardTurns = 0;
+        [self recordCurrentPageDebounced];
         [self presentCurrentSpreadWithContinueAcrossVolumes:continueAcrossVolumes];
         return;
     }
@@ -347,6 +594,7 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
         if (self.consecutiveBackwardTurns < 2) {
             self.consecutiveBackwardTurns += 1;
         }
+        [self recordCurrentPageDebounced];
         [self presentCurrentSpreadWithContinueAcrossVolumes:continueAcrossVolumes];
         return;
     }
@@ -365,6 +613,7 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
     NSUInteger step = [self step];
     self.currentIndex = index - (index % step);
     self.consecutiveBackwardTurns = 0;
+    [self recordCurrentPageDebounced];
     [self presentCurrentSpreadWithContinueAcrossVolumes:NO];
     return YES;
 }
@@ -373,6 +622,7 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
     self.direction = (self.direction == XSCReadingDirectionLTR)
         ? XSCReadingDirectionRTL
         : XSCReadingDirectionLTR;
+    [self recordCurrentDirectionDebounced];
     [self presentCurrentSpreadWithContinueAcrossVolumes:NO];
 }
 
@@ -383,6 +633,7 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
     NSUInteger step = [self step];
     self.currentIndex -= (self.currentIndex % step);
     self.consecutiveBackwardTurns = 0;
+    [self recordCurrentPageDebounced];
     [self presentCurrentSpreadWithContinueAcrossVolumes:NO];
 }
 
@@ -395,7 +646,7 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
  the boundary, the new XSCBook swaps in synchronously (< 0.2 ms) and the old
  book slides into the opposite pre-warm slot for instant back-crossing.
  */
-- (void)clearPrewarmedVolumes {
+- (void)clearPrewarmedVolumes __attribute__((objc_direct)) {
     [_prewarmNextToken cancel];
     [_prewarmPrevToken cancel];
     _prewarmNextToken = nil;
@@ -406,7 +657,7 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
     _prewarmPrevBookID = 0;
 }
 
-- (void)maybePrewarmAdjacentVolumes {
+- (void)maybePrewarmAdjacentVolumes __attribute__((objc_direct)) {
     XSCBook *book = self.book;
     if (!book || book.pageCount == 0) return;
 
@@ -422,7 +673,7 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
     }
 }
 
-- (void)startPrewarmAdjacentForward:(BOOL)forward forBook:(XSCBook *)book {
+- (void)startPrewarmAdjacentForward:(BOOL)forward forBook:(XSCBook *)book __attribute__((objc_direct)) {
     uint64_t expectedBookID = book.bookID;
     NSURL *sourceURL = book.sourceURL;
     XSCCancelToken *token = [[XSCCancelToken alloc] init];
@@ -477,7 +728,7 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
     });
 }
 
-- (void)crossToAdjacentVolumeForward:(BOOL)forward {
+- (void)crossToAdjacentVolumeForward:(BOOL)forward __attribute__((objc_direct)) {
     XSCBook *currentBook = self.book;
     if (!currentBook) return;
 
@@ -510,7 +761,8 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
 
         [self commitLoadedBook:prewarmed
                     startAtEnd:!forward
-                  keepInCache:YES
+              restoreSavedPage:NO
+                   keepInCache:YES
          continueAcrossVolumes:YES];
         return;
     }
@@ -550,23 +802,24 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
 
 #pragma mark - Zero-Hop Synchronous Presentation
 
-- (void)presentCurrentSpreadWithContinueAcrossVolumes:(BOOL)continueAcrossVolumes {
+- (void)presentCurrentSpreadWithContinueAcrossVolumes:(BOOL)continueAcrossVolumes __attribute__((objc_direct)) {
     _displayGeneration += 1;
     uint64_t gen = _displayGeneration;
     _displayResolved = NO;
 
+    id<XSCReaderModelDelegate> delegate = self.delegate;
     XSCBook *book = self.book;
     if (!book || book.pageCount == 0) {
         _displayedLeftPage = nil;
         _displayedRightPage = nil;
         _displayResolved = YES;
-        [self.delegate readerModel:self
-                   displayLeftPage:nil
-                         rightPage:nil
-                      showEmptyCTA:!self.isLoading
-                         isLoading:self.isLoading
-                        statusText:(self.isLoading ? @"Opening book\u2026" : nil)];
-        [self.delegate readerModelDidUpdateState:self];
+        [delegate readerModel:self
+              displayLeftPage:nil
+                    rightPage:nil
+                 showEmptyCTA:!self.isLoading
+                    isLoading:self.isLoading
+                   statusText:(self.isLoading ? @"Opening book\u2026" : nil)];
+        [delegate readerModelDidUpdateState:self];
         return;
     }
 
@@ -601,16 +854,16 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
         _displayResolved = YES;
         _displayedLeftPage = cachedLeft;
         _displayedRightPage = cachedRight;
-        [self.delegate readerModel:self
-                   displayLeftPage:cachedLeft
-                         rightPage:cachedRight
-                      showEmptyCTA:NO
-                         isLoading:NO
-                        statusText:nil];
+        [delegate readerModel:self
+              displayLeftPage:cachedLeft
+                    rightPage:cachedRight
+                 showEmptyCTA:NO
+                    isLoading:NO
+                   statusText:nil];
         [self.imageStore updateRetentionAndPrefetchForBook:book
                                             visibleIndices:visibleSet
                                             orderedIndices:prefetchOrder];
-        [self.delegate readerModelDidUpdateState:self];
+        [delegate readerModelDidUpdateState:self];
         if (continueAcrossVolumes) {
             [self maybePrewarmAdjacentVolumes];
         }
@@ -622,7 +875,7 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
     [self.imageStore updateRetentionAndPrefetchForBook:book
                                         visibleIndices:visibleSet
                                         orderedIndices:prefetchOrder];
-    [self.delegate readerModelDidUpdateState:self];
+    [delegate readerModelDidUpdateState:self];
 
     __block XSCDecodedPage *resolvedLeft = cachedLeft;
     __block XSCDecodedPage *resolvedRight = cachedRight;
@@ -636,26 +889,27 @@ static const uint64_t kXSCLoadingGraceNsec = 120ULL * NSEC_PER_MSEC;
         if (!leftDone || !rightDone) return;
 
         self->_displayResolved = YES;
+        id<XSCReaderModelDelegate> cbDelegate = self.delegate;
         BOOL allFailed = (leftIdx != NSNotFound ? leftFailed : YES)
             && (rightIdx != NSNotFound ? rightFailed : YES);
         if (allFailed) {
             self->_displayedLeftPage = nil;
             self->_displayedRightPage = nil;
-            [self.delegate readerModel:self
-                       displayLeftPage:nil
-                             rightPage:nil
-                          showEmptyCTA:NO
-                             isLoading:NO
-                            statusText:@"Unreadable Image"];
+            [cbDelegate readerModel:self
+                    displayLeftPage:nil
+                          rightPage:nil
+                       showEmptyCTA:NO
+                          isLoading:NO
+                         statusText:@"Unreadable Image"];
         } else {
             self->_displayedLeftPage = resolvedLeft;
             self->_displayedRightPage = resolvedRight;
-            [self.delegate readerModel:self
-                       displayLeftPage:resolvedLeft
-                             rightPage:resolvedRight
-                          showEmptyCTA:NO
-                             isLoading:NO
-                            statusText:nil];
+            [cbDelegate readerModel:self
+                    displayLeftPage:resolvedLeft
+                          rightPage:resolvedRight
+                       showEmptyCTA:NO
+                          isLoading:NO
+                         statusText:nil];
         }
     };
 

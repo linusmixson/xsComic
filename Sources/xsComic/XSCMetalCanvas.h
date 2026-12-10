@@ -1,29 +1,26 @@
 #pragma once
 
 #import <AppKit/AppKit.h>
-#import "XSCImageStore.h"
+#import "XSCMetalRenderer.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
-typedef NS_ENUM(NSInteger, XSCZoomMode) {
-    XSCZoomModeFit = 0,
-    XSCZoomModeCustom = 1,
-};
-
-/// Direct CAMetalLayer comic page canvas with zero-copy IOSurface -> MTLTexture binding,
-/// inline MSL Lanczos-3 / Bicubic scaling, EXIF orientation, 120 Hz focal-point pinch-zoom,
-/// smooth panning, and native NSImageView overlay for multi-frame animated GIFs.
+/// macOS AppKit NSView wrapper around the shared XSCMetalRenderer core.
+/// Hosts a CAMetalLayer, forwards trackpad pinch/scroll/drag gestures and
+/// file drag-and-drop, and manages lazy AppKit overlays for empty state,
+/// loading text, and multi-frame animated GIFs.
+__attribute__((objc_direct_members))
 @interface XSCMetalCanvas : NSView
 
 @property (nonatomic, readonly) XSCZoomMode zoomMode;
-@property (nonatomic, readonly) CGFloat zoomScale; // Effective scale (actual fitted scale in Fit mode, or custom scale)
+@property (nonatomic, readonly) CGFloat zoomScale;
 
 @property (nonatomic, copy, nullable) void (^onZoomChanged)(XSCZoomMode mode, CGFloat effectiveScale);
 @property (nonatomic, copy, nullable) void (^onOpenURLsDropped)(NSArray<NSURL *> *urls);
 @property (nonatomic, copy, nullable) void (^onChooseBookRequested)(void);
+@property (nonatomic, copy, nullable) void (^onCopyPageRequested)(XSCDecodedPage *page);
+@property (nonatomic, copy, nullable) void (^onCopySpreadRequested)(void);
 
-/// Synchronously updates displayed pages and renders immediately (single-frame <0.2 ms on cache hit).
-/// Pass `leftPage` (and optional `rightPage` for 2-page spread).
 - (void)displayLeftPage:(nullable XSCDecodedPage *)leftPage
               rightPage:(nullable XSCDecodedPage *)rightPage
            showEmptyCTA:(BOOL)showEmptyCTA

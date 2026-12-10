@@ -23,7 +23,8 @@ typedef NS_ENUM(NSInteger, XSCPageTurnKey) {
 
 @class XSCReaderModel;
 
-@protocol XSCReaderModelDelegate <NSObject>
+__attribute__((objc_non_runtime_protocol))
+@protocol XSCReaderModelDelegate
 - (void)readerModelDidUpdateState:(XSCReaderModel *)model;
 - (void)readerModel:(XSCReaderModel *)model
      displayLeftPage:(nullable XSCDecodedPage *)leftPage
@@ -42,6 +43,7 @@ typedef NS_ENUM(NSInteger, XSCPageTurnKey) {
  Archive I/O and image decoding stay strictly off the main thread in XSCBook
  and XSCImageStore.
  */
+__attribute__((objc_direct_members))
 @interface XSCReaderModel : NSObject
 
 @property (nonatomic, weak, nullable) id<XSCReaderModelDelegate> delegate;
@@ -59,11 +61,19 @@ typedef NS_ENUM(NSInteger, XSCPageTurnKey) {
 /// Human-readable page label e.g. "1" or "2-3" (or "1 / 120").
 @property (nonatomic, readonly) NSString *pageIndicatorText;
 
-- (instancetype)init;
 - (instancetype)initWithImageStore:(XSCImageStore *)imageStore;
+- (instancetype)initWithImageStore:(XSCImageStore *)imageStore
+                          defaults:(nullable NSUserDefaults *)defaults;
 
 - (void)openURL:(NSURL *)url;
 - (void)openURL:(NSURL *)url startAtEnd:(BOOL)startAtEnd;
+
+/// Recently opened book URLs (most recent first), persisted in defaults.
+- (NSArray<NSURL *> *)recentBookURLs;
+/// Clears the persisted recent-books list (does not clear saved page positions).
+- (void)clearRecentBooks;
+/// Flushes any pending debounced reading-position writes synchronously to defaults.
+- (void)flushSavedState;
 
 - (void)turnPageForKey:(XSCPageTurnKey)key
    swapRTLPageTurnKeys:(BOOL)swapRTL

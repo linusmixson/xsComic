@@ -98,7 +98,10 @@ static BOOL XSCProbeBGRAIsGrayscale(const uint8_t *base, size_t width, size_t he
 
 #pragma mark - XSCDecodedPage
 
-@implementation XSCDecodedPage
+@implementation XSCDecodedPage {
+    os_unfair_lock _purgeLock;
+    uint8_t _purgeState; // 0 = non-volatile, 1 = volatile, 2 = purged
+}
 
 - (instancetype)initWithSurface:(IOSurfaceRef)surface
                      pixelWidth:(NSUInteger)pixelWidth
@@ -107,9 +110,11 @@ static BOOL XSCProbeBGRAIsGrayscale(const uint8_t *base, size_t width, size_t he
                     isGrayscale:(BOOL)isGrayscale
                       byteCount:(NSUInteger)byteCount
                   isAnimatedGIF:(BOOL)isAnimatedGIF
-                        gifData:(nullable NSData *)gifData {
+                        gifData:(nullable NSData *)gifData __attribute__((objc_direct)) {
     self = [super init];
     if (self) {
+        _purgeLock = OS_UNFAIR_LOCK_INIT;
+        _purgeState = 0;
         _surface = (IOSurfaceRef)CFRetain(surface);
         _pixelWidth = pixelWidth;
         _pixelHeight = pixelHeight;
@@ -125,7 +130,6 @@ static BOOL XSCProbeBGRAIsGrayscale(const uint8_t *base, size_t width, size_t he
 - (void)dealloc {
     if (_surface) {
         CFRelease(_surface);
-        _surface = NULL;
     }
 }
 
@@ -137,13 +141,30 @@ static BOOL XSCProbeBGRAIsGrayscale(const uint8_t *base, size_t width, size_t he
 }
 
 - (BOOL)pinNonVolatile {
+    os_unfair_lock_lock(&_purgeLock);
+    if (_purgeState == 0) {
+        os_unfair_lock_unlock(&_purgeLock);
+        return YES;
+    }
+    if (_purgeState == 2) {
+        os_unfair_lock_unlock(&_purgeLock);
+        return NO;
+    }
     uint32_t oldState = kIOSurfacePurgeableNonVolatile;
     kern_return_t kr = IOSurfaceSetPurgeable(_surface, kIOSurfacePurgeableNonVolatile, &oldState);
-    return kr == KERN_SUCCESS && oldState != kIOSurfacePurgeableEmpty;
+    BOOL ok = (kr == KERN_SUCCESS && oldState != kIOSurfacePurgeableEmpty);
+    _purgeState = ok ? 0 : 2;
+    os_unfair_lock_unlock(&_purgeLock);
+    return ok;
 }
 
 - (void)markVolatile {
-    IOSurfaceSetPurgeable(_surface, kIOSurfacePurgeableVolatile, NULL);
+    os_unfair_lock_lock(&_purgeLock);
+    if (_purgeState == 0) {
+        IOSurfaceSetPurgeable(_surface, kIOSurfacePurgeableVolatile, NULL);
+        _purgeState = 1;
+    }
+    os_unfair_lock_unlock(&_purgeLock);
 }
 
 @end
@@ -190,20 +211,43 @@ static XSCDecodedPage * _Nullable XSCDecodePageData(NSData *data) {
         BOOL isAnimatedGIF = (imageCount > 1u);
 
         CGImageRef cg = NULL;
+        BOOL usedThumbnail = NO;
         if (propW > kXSCMaxTextureDimension || propH > kXSCMaxTextureDimension) {
             NSDictionary *thumbOpts = @{
                 (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
                 (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @NO,
                 (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(kXSCMaxTextureDimension),
-                (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES,
-            };
-            cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)thumbOpts);
-        } else {
-            NSDictionary *imgOpts = @{
-                (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES,
                 (__bridge NSString *)kCGImageSourceShouldCache: @NO,
             };
-            cg = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)imgOpts);
+            cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)thumbOpts);
+            usedThumbnail = YES;
+        } else {
+            /*
+             Pass ShouldCache=@NO WITHOUT ShouldCacheImmediately=@YES: setting
+             both causes ImageIO to decode once during CreateImageAtIndex,
+             discard the uncached bitmap, and decode a second time during
+             CGContextDrawImage (~2x slower). Streaming decode in
+             CGContextDrawImage decodes once straight into our IOSurface.
+             */
+            cg = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)srcOpts);
+            if (!cg) {
+                cg = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+            }
+        }
+
+        if (cg && !usedThumbnail) {
+            size_t rawW = CGImageGetWidth(cg);
+            size_t rawH = CGImageGetHeight(cg);
+            if (rawW > kXSCMaxTextureDimension || rawH > kXSCMaxTextureDimension) {
+                CGImageRelease(cg);
+                NSDictionary *thumbOpts = @{
+                    (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                    (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @NO,
+                    (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(kXSCMaxTextureDimension),
+                    (__bridge NSString *)kCGImageSourceShouldCache: @NO,
+                };
+                cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)thumbOpts);
+            }
         }
         CFRelease(src);
 
@@ -220,8 +264,8 @@ static XSCDecodedPage * _Nullable XSCDecodePageData(NSData *data) {
 
         /*
          Only take the direct 8-bit monochrome path when the source has no
-         alpha channel. Grayscale+Alpha PNGs fall through to BGRA so
-         transparency is preserved (or repacked to L008 if all pixels are opaque).
+         alpha channel or color-key mask. Grayscale+Alpha PNGs fall through to
+         BGRA so transparency is preserved (or repacked to L008 if opaque).
          */
         CGColorSpaceRef srcCS = CGImageGetColorSpace(cg);
         CGImageAlphaInfo alphaInfo = CGImageGetAlphaInfo(cg);
@@ -239,43 +283,42 @@ static XSCDecodedPage * _Nullable XSCDecodePageData(NSData *data) {
         if (isOpaqueMonochrome) {
             size_t bpr = 0;
             IOSurfaceRef graySurf = XSCCreateIOSurface(w, h, kXSCPixelFormatL008, 1u, &bpr);
-            if (!graySurf) {
-                CGImageRelease(cg);
-                return nil;
+            if (graySurf) {
+                if (IOSurfaceLock(graySurf, 0, NULL) == KERN_SUCCESS) {
+                    CGColorSpaceRef grayCS = CGColorSpaceCreateWithName(kCGColorSpaceGenericGrayGamma2_2);
+                    if (!grayCS) {
+                        grayCS = CGColorSpaceCreateDeviceGray();
+                    }
+                    CGContextRef ctx = CGBitmapContextCreate(IOSurfaceGetBaseAddress(graySurf),
+                                                             w, h, 8u, bpr, grayCS,
+                                                             (CGBitmapInfo)kCGImageAlphaNone);
+                    CGColorSpaceRelease(grayCS);
+                    if (ctx) {
+                        CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+                        CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)w, (CGFloat)h), cg);
+                        CGContextRelease(ctx);
+                        IOSurfaceUnlock(graySurf, 0, NULL);
+                        finalSurface = graySurf;
+                        finalGrayscale = YES;
+                        finalByteCount = bpr * h;
+                    } else {
+                        IOSurfaceUnlock(graySurf, 0, NULL);
+                        CFRelease(graySurf);
+                    }
+                } else {
+                    CFRelease(graySurf);
+                }
             }
-            if (IOSurfaceLock(graySurf, 0, NULL) != kIOReturnSuccess) {
-                CFRelease(graySurf);
-                CGImageRelease(cg);
-                return nil;
-            }
-            CGColorSpaceRef grayCS = CGColorSpaceCreateWithName(kCGColorSpaceGenericGrayGamma2_2);
-            if (!grayCS) {
-                grayCS = CGColorSpaceCreateDeviceGray();
-            }
-            CGContextRef ctx = CGBitmapContextCreate(IOSurfaceGetBaseAddress(graySurf),
-                                                     w, h, 8u, bpr, grayCS,
-                                                     (CGBitmapInfo)kCGImageAlphaNone);
-            CGColorSpaceRelease(grayCS);
-            if (ctx) {
-                CGContextSetBlendMode(ctx, kCGBlendModeCopy);
-                CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)w, (CGFloat)h), cg);
-                CGContextRelease(ctx);
-                IOSurfaceUnlock(graySurf, 0, NULL);
-                finalSurface = graySurf;
-                finalGrayscale = YES;
-                finalByteCount = bpr * h;
-            } else {
-                IOSurfaceUnlock(graySurf, 0, NULL);
-                CFRelease(graySurf);
-            }
-        } else {
+        }
+
+        if (!finalSurface) {
             size_t bgraBpr = 0;
             IOSurfaceRef bgraSurf = XSCCreateIOSurface(w, h, kXSCPixelFormatBGRA, 4u, &bgraBpr);
             if (!bgraSurf) {
                 CGImageRelease(cg);
                 return nil;
             }
-            if (IOSurfaceLock(bgraSurf, 0, NULL) != kIOReturnSuccess) {
+            if (IOSurfaceLock(bgraSurf, 0, NULL) != KERN_SUCCESS) {
                 CFRelease(bgraSurf);
                 CGImageRelease(cg);
                 return nil;
@@ -302,7 +345,7 @@ static XSCDecodedPage * _Nullable XSCDecodePageData(NSData *data) {
             if (detectedGray) {
                 size_t grayBpr = 0;
                 IOSurfaceRef graySurf = XSCCreateIOSurface(w, h, kXSCPixelFormatL008, 1u, &grayBpr);
-                if (graySurf && IOSurfaceLock(graySurf, 0, NULL) == kIOReturnSuccess) {
+                if (graySurf && IOSurfaceLock(graySurf, 0, NULL) == KERN_SUCCESS) {
                     /*
                      In memory, BGRA8888 is [B, G, R, A]; channel 1 is G.
                      vImage handles arbitrary widths and 64-byte padded strides cleanly.
@@ -372,11 +415,13 @@ static XSCDecodedPage * _Nullable XSCDecodePageData(NSData *data) {
 
 #pragma mark - Cache Entry & Pending State
 
-@interface XSCCacheEntry : NSObject
-@property (nonatomic, strong) XSCDecodedPage *page;
-@property (nonatomic, assign) uint64_t bookID;
-@property (nonatomic, assign) NSUInteger rank;
-@property (nonatomic, assign) uint64_t lastAccessSeq;
+@interface XSCCacheEntry : NSObject {
+@public
+    XSCDecodedPage *_page;
+    uint64_t _bookID;
+    NSUInteger _rank;
+    uint64_t _lastAccessSeq;
+}
 @end
 
 @implementation XSCCacheEntry
@@ -384,10 +429,12 @@ static XSCDecodedPage * _Nullable XSCDecodePageData(NSData *data) {
 
 typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
 
-@interface XSCPendingDecode : NSObject
-@property (nonatomic, strong) NSMutableArray<XSCPageCompletion> *completions;
-@property (nonatomic, assign) BOOL isVisible;
-@property (nonatomic, assign) NSUInteger rank;
+@interface XSCPendingDecode : NSObject {
+@public
+    NSMutableArray<XSCPageCompletion> *_completions;
+    BOOL _isVisible;
+    NSUInteger _rank;
+}
 @end
 
 @implementation XSCPendingDecode
@@ -466,14 +513,14 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
         os_unfair_lock_unlock(&_lock);
         return nil;
     }
-    if (![entry.page pinNonVolatile]) {
-        _currentByteCount -= entry.page.byteCount;
+    if (![entry->_page pinNonVolatile]) {
+        _currentByteCount -= entry->_page.byteCount;
         [_cache removeObjectForKey:key];
         os_unfair_lock_unlock(&_lock);
         return nil;
     }
-    entry.lastAccessSeq = ++_accessSeq;
-    XSCDecodedPage *page = entry.page;
+    entry->_lastAccessSeq = ++_accessSeq;
+    XSCDecodedPage *page = entry->_page;
     os_unfair_lock_unlock(&_lock);
     return page;
 }
@@ -495,19 +542,19 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
     // 1. Check cache hit
     XSCCacheEntry *hit = _cache[key];
     if (hit) {
-        if ([hit.page pinNonVolatile]) {
-            hit.lastAccessSeq = ++_accessSeq;
+        if ([hit->_page pinNonVolatile]) {
+            hit->_lastAccessSeq = ++_accessSeq;
             if (isVisible) {
-                hit.rank = 0;
+                hit->_rank = 0;
             }
-            XSCDecodedPage *page = hit.page;
+            XSCDecodedPage *page = hit->_page;
             os_unfair_lock_unlock(&_lock);
             if (completion) {
                 dispatch_async(dispatch_get_main_queue(), ^{ completion(page, NO); });
             }
             return;
         } else {
-            _currentByteCount -= hit.page.byteCount;
+            _currentByteCount -= hit->_page.byteCount;
             [_cache removeObjectForKey:key];
         }
     }
@@ -525,11 +572,11 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
     XSCPendingDecode *existing = _pending[key];
     if (existing) {
         if (completion) {
-            [existing.completions addObject:[completion copy]];
+            [existing->_completions addObject:[completion copy]];
         }
         if (isVisible) {
-            existing.isVisible = YES;
-            existing.rank = 0;
+            existing->_isVisible = YES;
+            existing->_rank = 0;
         }
         os_unfair_lock_unlock(&_lock);
         return;
@@ -537,11 +584,11 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
 
     // 4. Start new decode
     XSCPendingDecode *pending = [[XSCPendingDecode alloc] init];
-    pending.isVisible = isVisible;
+    pending->_isVisible = isVisible;
     NSNumber *rankNum = _retentionRanks[key];
-    pending.rank = isVisible ? 0u : (rankNum ? rankNum.unsignedIntegerValue : NSUIntegerMax);
+    pending->_rank = isVisible ? 0u : (rankNum ? rankNum.unsignedIntegerValue : NSUIntegerMax);
     if (completion) {
-        [pending.completions addObject:[completion copy]];
+        [pending->_completions addObject:[completion copy]];
     }
     _pending[key] = pending;
     uint64_t expectedGen = atomic_load_explicit(&_prefetchGeneration, memory_order_relaxed);
@@ -551,30 +598,43 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
     [self dispatchDecodeForBook:book
                           index:index
                             key:key
+                        pending:pending
                       isVisible:isVisible
                     prefetchGen:expectedGen
                        resetGen:resetGen
                       isPrewarm:NO];
 }
 
+- (BOOL)shouldCancelPrefetchForPending:(XSCPendingDecode *)pending
+                           expectedGen:(uint64_t)expectedGen __attribute__((objc_direct)) {
+    if (atomic_load_explicit(&_prefetchGeneration, memory_order_acquire) == expectedGen) {
+        return NO;
+    }
+    os_unfair_lock_lock(&_lock);
+    BOOL promoted = pending->_isVisible;
+    os_unfair_lock_unlock(&_lock);
+    return !promoted;
+}
+
 - (void)dispatchDecodeForBook:(XSCBook *)book
                         index:(NSUInteger)index
                           key:(NSNumber *)key
+                      pending:(XSCPendingDecode *)pending
                     isVisible:(BOOL)isVisible
                   prefetchGen:(uint64_t)expectedGen
                      resetGen:(uint64_t)resetGen
-                    isPrewarm:(BOOL)isPrewarm {
+                    isPrewarm:(BOOL)isPrewarm __attribute__((objc_direct)) {
     qos_class_t qos = isVisible ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
     dispatch_block_t work = dispatch_block_create_with_qos_class(0, qos, 0, ^{
         if (!isVisible && !isPrewarm) {
-            if (atomic_load_explicit(&self->_prefetchGeneration, memory_order_relaxed) != expectedGen) {
-                [self finishDecodeForKey:key bookID:book.bookID page:nil cancelled:YES resetGen:resetGen isPrewarm:isPrewarm];
+            if ([self shouldCancelPrefetchForPending:pending expectedGen:expectedGen]) {
+                [self finishDecodeForKey:key book:book index:index pending:pending page:nil cancelled:YES resetGen:resetGen isPrewarm:isPrewarm];
                 return;
             }
             dispatch_semaphore_wait(self->_prefetchDecodeSem, DISPATCH_TIME_FOREVER);
-            if (atomic_load_explicit(&self->_prefetchGeneration, memory_order_relaxed) != expectedGen) {
+            if ([self shouldCancelPrefetchForPending:pending expectedGen:expectedGen]) {
                 dispatch_semaphore_signal(self->_prefetchDecodeSem);
-                [self finishDecodeForKey:key bookID:book.bookID page:nil cancelled:YES resetGen:resetGen isPrewarm:isPrewarm];
+                [self finishDecodeForKey:key book:book index:index pending:pending page:nil cancelled:YES resetGen:resetGen isPrewarm:isPrewarm];
                 return;
             }
         } else if (isPrewarm) {
@@ -585,7 +645,7 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
 
         XSCDecodedPage *decoded = nil;
         BOOL cancelled = NO;
-        if (!isVisible && !isPrewarm && atomic_load_explicit(&self->_prefetchGeneration, memory_order_relaxed) != expectedGen) {
+        if (!isVisible && !isPrewarm && [self shouldCancelPrefetchForPending:pending expectedGen:expectedGen]) {
             cancelled = YES;
         } else {
             @autoreleasepool {
@@ -601,33 +661,61 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
             dispatch_semaphore_signal(self->_prefetchDecodeSem);
         }
 
-        [self finishDecodeForKey:key bookID:book.bookID page:decoded cancelled:cancelled resetGen:resetGen isPrewarm:isPrewarm];
+        [self finishDecodeForKey:key book:book index:index pending:pending page:decoded cancelled:cancelled resetGen:resetGen isPrewarm:isPrewarm];
     });
     dispatch_async(_decodeQueue, work);
 }
 
 - (void)finishDecodeForKey:(NSNumber *)key
-                    bookID:(uint64_t)bookID
+                      book:(XSCBook *)book
+                     index:(NSUInteger)index
+                   pending:(XSCPendingDecode *)expectedPending
                       page:(nullable XSCDecodedPage *)page
                  cancelled:(BOOL)cancelled
                   resetGen:(uint64_t)resetGen
-                 isPrewarm:(BOOL)isPrewarm {
+                 isPrewarm:(BOOL)isPrewarm __attribute__((objc_direct)) {
+    uint64_t bookID = book.bookID;
     os_unfair_lock_lock(&_lock);
     XSCPendingDecode *pending = _pending[key];
-    [_pending removeObjectForKey:key];
+    if (pending != expectedPending) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
 
     /*
      If resetKeepingBook: ran while this decode was in flight and dropped this
      bookID, discard the stale result rather than repopulating the cache.
      */
     BOOL staleBook = (resetGen != _resetGeneration) && (_keptBookID == 0ull || bookID != _keptBookID);
+
+    /*
+     If a prefetch cancelled right before a visible request promoted this same
+     pending entry, re-dispatch immediately at visible priority instead of
+     delivering a false nil/unreadable completion.
+     */
+    if (cancelled && !staleBook && pending->_isVisible) {
+        uint64_t retryGen = atomic_load_explicit(&_prefetchGeneration, memory_order_relaxed);
+        uint64_t retryResetGen = _resetGeneration;
+        os_unfair_lock_unlock(&_lock);
+        [self dispatchDecodeForBook:book
+                              index:index
+                                key:key
+                            pending:pending
+                          isVisible:YES
+                        prefetchGen:retryGen
+                           resetGen:retryResetGen
+                          isPrewarm:NO];
+        return;
+    }
+
+    [_pending removeObjectForKey:key];
     BOOL effectiveCancelled = cancelled || staleBook;
 
     if (page && !effectiveCancelled) {
         NSNumber *rankNum = _retentionRanks[key];
         NSUInteger rank;
         BOOL keepPinned = NO;
-        if (pending && pending.isVisible) {
+        if (pending->_isVisible) {
             rank = 0u;
             keepPinned = YES;
         } else if (rankNum) {
@@ -655,7 +743,7 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
         [_failedKeys addObject:key];
     }
 
-    NSArray<XSCPageCompletion> *completions = pending.completions;
+    NSArray<XSCPageCompletion> *completions = pending->_completions;
     os_unfair_lock_unlock(&_lock);
 
     if (completions.count > 0) {
@@ -672,14 +760,14 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
 - (void)lockedInsertPage:(XSCDecodedPage *)page
                   forKey:(NSNumber *)key
                   bookID:(uint64_t)bookID
-                    rank:(NSUInteger)incomingRank {
+                    rank:(NSUInteger)incomingRank __attribute__((objc_direct)) {
     if (page.byteCount > _maxByteBudget) {
         return;
     }
 
     XSCCacheEntry *existing = _cache[key];
     if (existing) {
-        _currentByteCount -= existing.page.byteCount;
+        _currentByteCount -= existing->_page.byteCount;
         [_cache removeObjectForKey:key];
     }
 
@@ -689,15 +777,15 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
             return;
         }
         XSCCacheEntry *victim = _cache[victimKey];
-        _currentByteCount -= victim.page.byteCount;
+        _currentByteCount -= victim->_page.byteCount;
         [_cache removeObjectForKey:victimKey];
     }
 
     XSCCacheEntry *entry = [[XSCCacheEntry alloc] init];
-    entry.page = page;
-    entry.bookID = bookID;
-    entry.rank = incomingRank;
-    entry.lastAccessSeq = ++_accessSeq;
+    entry->_page = page;
+    entry->_bookID = bookID;
+    entry->_rank = incomingRank;
+    entry->_lastAccessSeq = ++_accessSeq;
     _cache[key] = entry;
     _currentByteCount += page.byteCount;
 }
@@ -707,17 +795,17 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
  Evicts the highest-rank (least useful) entry, breaking ties by oldest access.
  Admission control refuses eviction if every resident outranks the incoming page.
  */
-- (nullable NSNumber *)lockedEvictionVictimForIncomingRank:(NSUInteger)incomingRank {
+- (nullable NSNumber *)lockedEvictionVictimForIncomingRank:(NSUInteger)incomingRank __attribute__((objc_direct)) {
     NSNumber *victimKey = nil;
     NSUInteger worstRank = 0;
     uint64_t oldestSeq = UINT64_MAX;
 
     for (NSNumber *candidateKey in _cache) {
         XSCCacheEntry *entry = _cache[candidateKey];
-        if (!victimKey || entry.rank > worstRank || (entry.rank == worstRank && entry.lastAccessSeq < oldestSeq)) {
+        if (!victimKey || entry->_rank > worstRank || (entry->_rank == worstRank && entry->_lastAccessSeq < oldestSeq)) {
             victimKey = candidateKey;
-            worstRank = entry.rank;
-            oldestSeq = entry.lastAccessSeq;
+            worstRank = entry->_rank;
+            oldestSeq = entry->_lastAccessSeq;
         }
     }
 
@@ -734,8 +822,9 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
         return;
     }
 
-    uint64_t gen = atomic_fetch_add_explicit(&_prefetchGeneration, 1u, memory_order_relaxed) + 1u;
     NSMutableArray<NSNumber *> *toPrefetch = [NSMutableArray arrayWithCapacity:orderedIndices.count];
+    NSMutableArray<XSCPendingDecode *> *toPrefetchPending = [NSMutableArray arrayWithCapacity:orderedIndices.count];
+    uint64_t gen = 0;
     uint64_t resetGen = 0;
 
     os_unfair_lock_lock(&_lock);
@@ -748,7 +837,16 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
         NSNumber *k = @(XSCPageCacheKey(book.bookID, idx));
         [visibleKeys addObject:k];
         self->_retentionRanks[k] = @0;
+        XSCPendingDecode *inflight = self->_pending[k];
+        if (inflight) {
+            inflight->_isVisible = YES;
+            inflight->_rank = 0u;
+        }
     }];
+
+    // Advance prefetch generation AFTER promoting any in-flight visible pages
+    // so their background workers never self-cancel on the generation bump.
+    gen = atomic_fetch_add_explicit(&_prefetchGeneration, 1u, memory_order_release) + 1u;
 
     NSUInteger rank = 1u;
     for (NSNumber *idxNum in orderedIndices) {
@@ -769,29 +867,29 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
         XSCCacheEntry *entry = _cache[k];
         NSNumber *newRank = _retentionRanks[k];
         if (newRank) {
-            entry.rank = newRank.unsignedIntegerValue;
-        } else if (entry.bookID != book.bookID) {
+            entry->_rank = newRank.unsignedIntegerValue;
+        } else if (entry->_bookID != book.bookID) {
             // Keep prewarmed adjacent-volume pages below active window but evictable.
-            entry.rank = 1000u;
+            entry->_rank = 1000u;
         } else {
-            entry.rank = NSUIntegerMax;
+            entry->_rank = NSUIntegerMax;
         }
 
         if ([visibleKeys containsObject:k]) {
-            if (![entry.page pinNonVolatile]) {
+            if (![entry->_page pinNonVolatile]) {
                 if (!purgedVisibleKeys) {
                     purgedVisibleKeys = [NSMutableArray array];
                 }
                 [purgedVisibleKeys addObject:k];
             }
         } else {
-            [entry.page markVolatile];
+            [entry->_page markVolatile];
         }
     }
     for (NSNumber *pk in purgedVisibleKeys) {
         XSCCacheEntry *removed = _cache[pk];
         if (removed) {
-            _currentByteCount -= removed.page.byteCount;
+            _currentByteCount -= removed->_page.byteCount;
             [_cache removeObjectForKey:pk];
         }
     }
@@ -807,19 +905,21 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
             continue;
         }
         XSCPendingDecode *pending = [[XSCPendingDecode alloc] init];
-        pending.isVisible = NO;
-        pending.rank = _retentionRanks[k] ? _retentionRanks[k].unsignedIntegerValue : NSUIntegerMax;
+        pending->_isVisible = NO;
+        pending->_rank = _retentionRanks[k] ? _retentionRanks[k].unsignedIntegerValue : NSUIntegerMax;
         _pending[k] = pending;
         [toPrefetch addObject:idxNum];
+        [toPrefetchPending addObject:pending];
     }
     os_unfair_lock_unlock(&_lock);
 
-    for (NSNumber *idxNum in toPrefetch) {
-        NSUInteger idx = idxNum.unsignedIntegerValue;
+    for (NSUInteger i = 0; i < toPrefetch.count; i++) {
+        NSUInteger idx = toPrefetch[i].unsignedIntegerValue;
         NSNumber *k = @(XSCPageCacheKey(book.bookID, idx));
         [self dispatchDecodeForBook:book
                               index:idx
                                 key:k
+                            pending:toPrefetchPending[i]
                           isVisible:NO
                         prefetchGen:gen
                            resetGen:resetGen
@@ -838,8 +938,8 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
         return;
     }
     XSCPendingDecode *pending = [[XSCPendingDecode alloc] init];
-    pending.isVisible = NO;
-    pending.rank = 1000u;
+    pending->_isVisible = NO;
+    pending->_rank = 1000u;
     _pending[key] = pending;
     uint64_t gen = atomic_load_explicit(&_prefetchGeneration, memory_order_relaxed);
     uint64_t resetGen = _resetGeneration;
@@ -848,6 +948,7 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
     [self dispatchDecodeForBook:book
                           index:index
                             key:key
+                        pending:pending
                       isVisible:NO
                     prefetchGen:gen
                        resetGen:resetGen
@@ -869,12 +970,12 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
     } else {
         NSMutableArray<NSNumber *> *dropKeys = [NSMutableArray array];
         for (NSNumber *k in _cache) {
-            if (_cache[k].bookID != keepID) {
+            if (_cache[k]->_bookID != keepID) {
                 [dropKeys addObject:k];
             }
         }
         for (NSNumber *k in dropKeys) {
-            _currentByteCount -= _cache[k].page.byteCount;
+            _currentByteCount -= _cache[k]->_page.byteCount;
             [_cache removeObjectForKey:k];
         }
         NSMutableArray<NSNumber *> *dropFailed = [NSMutableArray array];
@@ -887,6 +988,25 @@ typedef void (^XSCPageCompletion)(XSCDecodedPage * _Nullable page, BOOL failed);
             [_failedKeys removeObject:k];
         }
     }
+    os_unfair_lock_unlock(&_lock);
+}
+
+- (void)handleMemoryWarning {
+    atomic_fetch_add_explicit(&_prefetchGeneration, 1u, memory_order_relaxed);
+    os_unfair_lock_lock(&_lock);
+    NSMutableArray<NSNumber *> *evictKeys = [NSMutableArray array];
+    for (NSNumber *k in _cache) {
+        NSNumber *rank = _retentionRanks[k];
+        if (!rank || rank.unsignedIntegerValue > 0u) {
+            [_cache[k]->_page markVolatile];
+            [evictKeys addObject:k];
+        }
+    }
+    for (NSNumber *k in evictKeys) {
+        _currentByteCount -= _cache[k]->_page.byteCount;
+        [_cache removeObjectForKey:k];
+    }
+    [_failedKeys removeAllObjects];
     os_unfair_lock_unlock(&_lock);
 }
 

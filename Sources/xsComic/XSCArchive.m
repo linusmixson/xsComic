@@ -12,6 +12,10 @@
 
 NSErrorDomain const XSCArchiveErrorDomain = @"XSCArchiveErrorDomain";
 
+#ifndef XSC_ENABLE_LIBARCHIVE
+#define XSC_ENABLE_LIBARCHIVE 1
+#endif
+
 #pragma mark - Limits & Constants
 
 /*
@@ -23,21 +27,25 @@ NSErrorDomain const XSCArchiveErrorDomain = @"XSCArchiveErrorDomain";
 static const uint64_t kXSCMaxEntryCount = 100000;
 static const uint64_t kXSCMaxPageBytes = 256ULL * 1024ULL * 1024ULL;
 static const uint64_t kXSCMaxCentralDirBytes = 64ULL * 1024ULL * 1024ULL;
+#if XSC_ENABLE_LIBARCHIVE
 static const uint64_t kXSCMaxInMemoryArchiveBytes = 256ULL * 1024ULL * 1024ULL;
-static const size_t kXSCMaxMetaHeaderBytes = 64 * 1024;
 static const size_t kXSCMaxInitialDataCap = 4 * 1024 * 1024;
+#endif
+static const size_t kXSCMaxMetaHeaderBytes = 64 * 1024;
 static const int kXSCMaxDirectoryDepth = 64;
 
 static _Atomic(uint64_t) gNextBookID = 1;
 
+#if XSC_ENABLE_LIBARCHIVE
 #pragma mark - Minimal libarchive.2.dylib C Declarations
 
 /*
- macOS ships /usr/lib/libarchive.2.dylib (libarchive 3.7.x with zlib, liblzma,
- libbz2, RAR4, RAR5, and 7z) and exposes its stub in the SDK as libarchive.tbd,
- but omits <archive.h>. Declaring the 14 C ABI entry points we need avoids both
- dlopen() boilerplate and spawning /usr/bin/bsdtar as a subprocess, while adding
- zero third-party bytes to the executable.
+ macOS and iOS ship /usr/lib/libarchive.2.dylib (libarchive 3.7.x with zlib,
+ liblzma, libbz2, RAR4, RAR5, and 7z) and expose its stub in the SDK as
+ libarchive.tbd, while omitting <archive.h>. Declaring the 14 C ABI entry
+ points we need avoids both dlopen() boilerplate and subprocesses, while adding
+ zero third-party bytes to the executable. App Store iOS builds can compile with
+ -DXSC_ENABLE_LIBARCHIVE=0 to omit undocumented linkage.
  */
 struct archive;
 struct archive_entry;
@@ -60,6 +68,7 @@ extern const char *archive_entry_pathname(struct archive_entry *);
 extern mode_t archive_entry_filetype(struct archive_entry *);
 extern int64_t archive_entry_size(struct archive_entry *);
 extern int archive_entry_is_encrypted(struct archive_entry *);
+#endif
 
 #pragma mark - Process-Scoped Spill Workspace (atexit Cleanup)
 
@@ -74,9 +83,6 @@ extern int archive_entry_is_encrypted(struct archive_entry *);
    • atexit(xscCleanupSpillRoot) removes the entire process root on normal exit,
      catching any open that was still in flight when the user quit.
  */
-static char gSpillRoot[PATH_MAX];
-static dispatch_once_t gSpillRootOnce;
-
 static void xscRemoveTreeAtPath(const char *path) {
     if (!path || path[0] == '\0') return;
     @autoreleasepool {
@@ -86,6 +92,10 @@ static void xscRemoveTreeAtPath(const char *path) {
         }
     }
 }
+
+#if XSC_ENABLE_LIBARCHIVE
+static char gSpillRoot[PATH_MAX];
+static dispatch_once_t gSpillRootOnce;
 
 static void xscCleanupSpillRoot(void) {
     xscRemoveTreeAtPath(gSpillRoot);
@@ -104,13 +114,39 @@ static const char *xscSpillWorkspaceRoot(void) {
     });
     return gSpillRoot;
 }
+#endif
 
 #pragma mark - Low-Level I/O & Extension Helpers
 
-static NSError *xscMakeError(XSCArchiveErrorCode code, NSString *description) {
-    return [NSError errorWithDomain:XSCArchiveErrorDomain
-                               code:code
-                           userInfo:@{NSLocalizedDescriptionKey: description}];
+static void xscSetError(NSError * _Nullable * _Nullable error,
+                        XSCArchiveErrorCode code,
+                        NSString *description) {
+    if (error) {
+        *error = [NSError errorWithDomain:XSCArchiveErrorDomain
+                                     code:code
+                                 userInfo:@{NSLocalizedDescriptionKey: description}];
+    }
+}
+
+static BOOL xscPreadAll(int fd, void *buf, size_t len, off_t offset);
+
+static NSData * _Nullable xscReadExactToData(int fd,
+                                             off_t offset,
+                                             size_t sz,
+                                             NSError * _Nullable * _Nullable error,
+                                             NSString *readErrMsg) {
+    if (sz == 0) return [NSData data];
+    void *buf = malloc(sz);
+    if (!buf) {
+        xscSetError(error, XSCArchiveErrorIOFailure, @"Out of memory.");
+        return nil;
+    }
+    if (!xscPreadAll(fd, buf, sz, offset)) {
+        free(buf);
+        xscSetError(error, XSCArchiveErrorIOFailure, readErrMsg);
+        return nil;
+    }
+    return [NSData dataWithBytesNoCopy:buf length:sz freeWhenDone:YES];
 }
 
 static inline bool xscIsCancelled(const _Atomic(bool) *flag) {
@@ -231,12 +267,14 @@ static bool xscIsImageExtCode(uint32_t code) {
 
 static bool xscIsArchiveExtCode(uint32_t code) {
     switch (code) {
+#if XSC_ENABLE_LIBARCHIVE
         case 0x377A:   // 7z
         case 0x636237: // cb7
         case 0x636272: // cbr
+        case 0x726172: // rar
+#endif
         case 0x636274: // cbt
         case 0x63627A: // cbz
-        case 0x726172: // rar
         case 0x746172: // tar
         case 0x7A6970: // zip
             return true;
@@ -495,6 +533,9 @@ static int xscCompareEntries(void *thunk, const void *lhsPtr, const void *rhsPtr
     // libarchive backend (immutable in-memory NSData array + optional spill dir)
     NSArray<NSData *> *_memoryPayloads;
     char *_spillDir;
+
+    // Security-scoped resource access (used on iOS Files / iCloud Drive URLs)
+    BOOL _securityScoped;
 }
 @end
 
@@ -528,7 +569,7 @@ static bool xscWalkDirectory(const char *dirPath,
     DIR *dir = opendir(dirPath);
     if (!dir) {
         if (error && !*error) {
-            *error = xscMakeError(XSCArchiveErrorIOFailure, @"The selected directory could not be read.");
+            xscSetError(error, XSCArchiveErrorIOFailure, @"The selected directory could not be read.");
         }
         return false;
     }
@@ -539,7 +580,7 @@ static bool xscWalkDirectory(const char *dirPath,
         // Amortize atomic cancellation load to once every 256 entries.
         if ((++(*visitedCount) & 255) == 0 && xscIsCancelled(cancelFlag)) {
             closedir(dir);
-            if (error) *error = xscMakeError(XSCArchiveErrorCancelled, @"Cancelled.");
+            xscSetError(error, XSCArchiveErrorCancelled, @"Cancelled.");
             return false;
         }
 
@@ -571,12 +612,12 @@ static bool xscWalkDirectory(const char *dirPath,
             XSCEntry e = {0};
             if (!xscArenaAppend2(arena, relPrefix, relPrefixLen, name, nameLen, &e.nameOffset, &e.nameLen)) {
                 closedir(dir);
-                if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory while scanning directory.");
+                xscSetError(error, XSCArchiveErrorIOFailure, @"Out of memory while scanning directory.");
                 return false;
             }
             if (!xscEntryListAppend(entries, e)) {
                 closedir(dir);
-                if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Directory exceeds maximum page limit.");
+                xscSetError(error, XSCArchiveErrorIOFailure, @"Directory exceeds maximum page limit.");
                 return false;
             }
         } else if (dType == DT_DIR) {
@@ -589,7 +630,7 @@ static bool xscWalkDirectory(const char *dirPath,
                 free(subFull);
                 free(nextPref);
                 closedir(dir);
-                if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory.");
+                xscSetError(error, XSCArchiveErrorIOFailure, @"Out of memory.");
                 return false;
             }
             xscJoinPath(subFull, subFullLen + 1, dirPath, dirPathLen, name, nameLen);
@@ -896,7 +937,7 @@ static void xscParsePaxRecords(const uint8_t *buf,
                              kind:(XSCBookKind)kind
                             arena:(XSCByteArena)arena
                           entries:(XSCEntry *)entries
-                        pageCount:(NSUInteger)pageCount {
+                        pageCount:(NSUInteger)pageCount __attribute__((objc_direct)) {
     self = [super init];
     if (self) {
         _sourceURL = [sourceURL copy];
@@ -926,6 +967,10 @@ static void xscParsePaxRecords(const uint8_t *buf,
         free(_spillDir);
         _spillDir = NULL;
     }
+    if (_securityScoped) {
+        [_sourceURL stopAccessingSecurityScopedResource];
+        _securityScoped = NO;
+    }
 }
 
 #pragma mark - Opening Books
@@ -934,19 +979,57 @@ static void xscParsePaxRecords(const uint8_t *buf,
                       cancelFlag:(nullable const _Atomic(bool) *)cancelFlag
                            error:(NSError * _Nullable * _Nullable)error {
     if (xscIsCancelled(cancelFlag)) {
-        if (error) *error = xscMakeError(XSCArchiveErrorCancelled, @"Cancelled.");
+        xscSetError(error, XSCArchiveErrorCancelled, @"Cancelled.");
         return nil;
     }
+
+    BOOL securityScoped = [url startAccessingSecurityScopedResource];
+#if !TARGET_OS_OSX
+    __block XSCBook *book = nil;
+    __block NSError *openError = nil;
+    // On iOS, Files.app / iCloud Drive / third-party File Provider URLs must be
+    // coordinated so the system materializes/downloads the file before POSIX stat/open.
+    NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+    NSError *coordError = nil;
+    [coordinator coordinateReadingItemAtURL:url
+                                    options:0
+                                      error:&coordError
+                                 byAccessor:^(NSURL *newURL) {
+        NSError *innerErr = nil;
+        book = [self openURLInternal:newURL cancelFlag:cancelFlag error:&innerErr];
+        openError = innerErr;
+    }];
+    if (!book && !openError && coordError) {
+        openError = coordError;
+    }
+#else
+    NSError *openError = nil;
+    XSCBook *book = [self openURLInternal:url cancelFlag:cancelFlag error:&openError];
+#endif
+
+    if (book) {
+        book->_securityScoped = securityScoped;
+        // Retain the original security-scoped URL so -dealloc balances the exact token.
+        if (securityScoped) {
+            book->_sourceURL = url;
+        }
+    } else {
+        if (securityScoped) {
+            [url stopAccessingSecurityScopedResource];
+        }
+        if (error) *error = openError;
+    }
+    return book;
+}
+
++ (nullable instancetype)openURLInternal:(NSURL *)url
+                              cancelFlag:(nullable const _Atomic(bool) *)cancelFlag
+                                   error:(NSError * _Nullable * _Nullable)error __attribute__((objc_direct)) {
 
     const char *path = url.fileSystemRepresentation;
-    if (!path || path[0] == '\0') {
-        if (error) *error = xscMakeError(XSCArchiveErrorMissingFile, @"The selected file no longer exists.");
-        return nil;
-    }
-
     struct stat st;
-    if (stat(path, &st) != 0) {
-        if (error) *error = xscMakeError(XSCArchiveErrorMissingFile, @"The selected file no longer exists.");
+    if (!path || path[0] == '\0' || stat(path, &st) != 0) {
+        xscSetError(error, XSCArchiveErrorMissingFile, @"The selected file no longer exists.");
         return nil;
     }
 
@@ -956,18 +1039,14 @@ static void xscParsePaxRecords(const uint8_t *buf,
 
     NSString *ext = url.pathExtension;
     if (![self isSupportedArchiveExtension:ext]) {
-        if (error) {
-            *error = xscMakeError(XSCArchiveErrorUnsupportedFormat,
-                                  [NSString stringWithFormat:@"Unsupported archive format: .%@", ext ?: @""]);
-        }
+        xscSetError(error, XSCArchiveErrorUnsupportedFormat,
+                    [NSString stringWithFormat:@"Unsupported archive format: .%@", ext ?: @""]);
         return nil;
     }
 
     // Reject FIFOs, sockets, and device nodes before any reader calls open(2).
     if (!S_ISREG(st.st_mode)) {
-        if (error) {
-            *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"The archive is not a regular file.");
-        }
+        xscSetError(error, XSCArchiveErrorCorruptArchive, @"The archive is not a regular file.");
         return nil;
     }
 
@@ -1006,74 +1085,55 @@ static void xscParsePaxRecords(const uint8_t *buf,
 + (nullable instancetype)openDirectoryURL:(NSURL *)url
                                      path:(const char *)path
                                cancelFlag:(nullable const _Atomic(bool) *)cancelFlag
-                                    error:(NSError * _Nullable * _Nullable)error {
+                                    error:(NSError * _Nullable * _Nullable)error __attribute__((objc_direct)) {
     size_t rootLen = strlen(path);
     while (rootLen > 1 && path[rootLen - 1] == '/') rootLen--;
     char *rootDir = (char *)malloc(rootLen + 1);
-    if (!rootDir) {
-        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory.");
-        return nil;
-    }
+    XSCByteArena arena = {0};
+    XSCEntryList list = {0};
+    XSCArchiveErrorCode errCode = XSCArchiveErrorIOFailure;
+    NSString *errMsg = nil;
+    XSCBook *book = nil;
+
+    if (!rootDir) { errMsg = @"Out of memory."; goto fail; }
     memcpy(rootDir, path, rootLen);
     rootDir[rootLen] = '\0';
 
-    XSCByteArena arena = {0};
-    if (!xscArenaInit(&arena, 16384)) {
-        free(rootDir);
-        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory.");
-        return nil;
-    }
-    XSCEntryList list = {0};
+    if (!xscArenaInit(&arena, 16384)) { errMsg = @"Out of memory."; goto fail; }
     size_t visited = 0;
 
     if (!xscWalkDirectory(rootDir, "", 0, 0, &arena, &list, &visited, cancelFlag, error)) {
-        free(rootDir);
-        free(list.items);
-        xscArenaFree(&arena);
-        return nil;
+        goto fail;
     }
-
     if (xscIsCancelled(cancelFlag)) {
-        free(rootDir);
-        free(list.items);
-        xscArenaFree(&arena);
-        if (error) *error = xscMakeError(XSCArchiveErrorCancelled, @"Cancelled.");
-        return nil;
+        errCode = XSCArchiveErrorCancelled; errMsg = @"Cancelled."; goto fail;
     }
-
     if (list.count == 0) {
-        free(rootDir);
-        free(list.items);
-        xscArenaFree(&arena);
-        if (error) *error = xscMakeError(XSCArchiveErrorNoImages, @"No readable images were found in this book.");
-        return nil;
+        errCode = XSCArchiveErrorNoImages; errMsg = @"No readable images were found in this book."; goto fail;
     }
 
     qsort_r(list.items, list.count, sizeof(XSCEntry), &arena, xscCompareEntries);
 
     if (xscIsCancelled(cancelFlag)) {
-        free(rootDir);
-        free(list.items);
-        xscArenaFree(&arena);
-        if (error) *error = xscMakeError(XSCArchiveErrorCancelled, @"Cancelled.");
-        return nil;
+        errCode = XSCArchiveErrorCancelled; errMsg = @"Cancelled."; goto fail;
     }
 
-    XSCBook *book = [[XSCBook alloc] initWithSourceURL:url
-                                                  kind:XSCBookKindDirectory
-                                                 arena:arena
-                                               entries:list.items
-                                             pageCount:list.count];
-    if (!book) {
-        free(rootDir);
-        free(list.items);
-        xscArenaFree(&arena);
-        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory.");
-        return nil;
-    }
+    book = [[XSCBook alloc] initWithSourceURL:url
+                                         kind:XSCBookKindDirectory
+                                        arena:arena
+                                      entries:list.items
+                                    pageCount:list.count];
+    if (!book) { errMsg = @"Out of memory."; goto fail; }
     book->_rootDir = rootDir;
     book->_rootDirLen = rootLen;
     return book;
+
+fail:
+    free(rootDir);
+    free(list.items);
+    xscArenaFree(&arena);
+    if (errMsg) xscSetError(error, errCode, errMsg);
+    return nil;
 }
 
 #pragma mark - Zero-Extraction ZIP / CBZ Backend (pread + EOCD + Zip64)
@@ -1089,40 +1149,38 @@ static void xscParsePaxRecords(const uint8_t *buf,
                                path:(const char *)path
                          cancelFlag:(nullable const _Atomic(bool) *)cancelFlag
                       needsFallback:(BOOL *)needsFallback
-                              error:(NSError * _Nullable * _Nullable)error {
+                              error:(NSError * _Nullable * _Nullable)error __attribute__((objc_direct)) {
     int fd = open(path, O_RDONLY | O_NONBLOCK);
+    uint8_t *tail = NULL;
+    uint8_t *cdBuf = NULL;
+    XSCByteArena arena = {0};
+    XSCEntryList list = {0};
+    XSCArchiveErrorCode errCode = XSCArchiveErrorCorruptArchive;
+    NSString *errMsg = nil;
+    XSCBook *book = nil;
+
     if (fd < 0) {
-        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Could not open archive file.");
-        return nil;
+        errCode = XSCArchiveErrorIOFailure; errMsg = @"Could not open archive file."; goto fail;
     }
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
-        close(fd);
-        if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"The archive is not a regular file.");
-        return nil;
+        errMsg = @"The archive is not a regular file."; goto fail;
     }
     uint64_t fileSize = (uint64_t)st.st_size;
     if (fileSize < 22) {
-        close(fd);
-        if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"The archive is truncated or not a ZIP file.");
-        return nil;
+        errMsg = @"The archive is truncated or not a ZIP file."; goto fail;
     }
 
     // 1. Read the tail (at most 65,557 bytes = 22-byte EOCD + max 65,535-byte comment)
     //    and scan backwards for End of Central Directory signature 0x06054b50.
     size_t tailLen = (size_t)(fileSize < 65557 ? fileSize : 65557);
     uint64_t tailOffset = fileSize - tailLen;
-    uint8_t *tail = (uint8_t *)malloc(tailLen);
+    tail = (uint8_t *)malloc(tailLen);
     if (!tail) {
-        close(fd);
-        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory.");
-        return nil;
+        errCode = XSCArchiveErrorIOFailure; errMsg = @"Out of memory."; goto fail;
     }
     if (!xscPreadAll(fd, tail, tailLen, (off_t)tailOffset)) {
-        free(tail);
-        close(fd);
-        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Failed reading ZIP directory.");
-        return nil;
+        errCode = XSCArchiveErrorIOFailure; errMsg = @"Failed reading ZIP directory."; goto fail;
     }
 
     int64_t eocdRel = -1;
@@ -1136,10 +1194,7 @@ static void xscParsePaxRecords(const uint8_t *buf,
         }
     }
     if (eocdRel < 0) {
-        free(tail);
-        close(fd);
-        if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"Invalid ZIP archive (missing central directory).");
-        return nil;
+        errMsg = @"Invalid ZIP archive (missing central directory)."; goto fail;
     }
 
     uint64_t cdCount = xscReadU16LE(tail + eocdRel + 10);
@@ -1170,35 +1225,24 @@ static void xscParsePaxRecords(const uint8_t *buf,
         }
     }
     free(tail);
+    tail = NULL;
 
     if (cdCount > kXSCMaxEntryCount || cdSize > kXSCMaxCentralDirBytes ||
         cdOffset > fileSize || cdSize > fileSize - cdOffset) {
-        close(fd);
-        if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"ZIP central directory bounds are invalid.");
-        return nil;
+        errMsg = @"ZIP central directory bounds are invalid."; goto fail;
     }
 
-    uint8_t *cdBuf = (uint8_t *)malloc(cdSize > 0 ? (size_t)cdSize : 1);
+    cdBuf = (uint8_t *)malloc(cdSize > 0 ? (size_t)cdSize : 1);
     if (!cdBuf) {
-        close(fd);
-        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory.");
-        return nil;
+        errCode = XSCArchiveErrorIOFailure; errMsg = @"Out of memory."; goto fail;
     }
     if (cdSize > 0 && !xscPreadAll(fd, cdBuf, (size_t)cdSize, (off_t)cdOffset)) {
-        free(cdBuf);
-        close(fd);
-        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Failed reading ZIP central directory.");
-        return nil;
+        errCode = XSCArchiveErrorIOFailure; errMsg = @"Failed reading ZIP central directory."; goto fail;
     }
 
-    XSCByteArena arena = {0};
     if (!xscArenaInit(&arena, 8192)) {
-        free(cdBuf);
-        close(fd);
-        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory.");
-        return nil;
+        errCode = XSCArchiveErrorIOFailure; errMsg = @"Out of memory."; goto fail;
     }
-    XSCEntryList list = {0};
 
     // 3. Walk Central Directory headers (0x02014b50) in memory.
     size_t cur = 0;
@@ -1206,19 +1250,13 @@ static void xscParsePaxRecords(const uint8_t *buf,
     uint64_t seen = 0;
     while (cur + 46 <= end) {
         if ((++seen & 255) == 0 && xscIsCancelled(cancelFlag)) {
-            free(cdBuf); free(list.items); xscArenaFree(&arena); close(fd);
-            if (error) *error = xscMakeError(XSCArchiveErrorCancelled, @"Cancelled.");
-            return nil;
+            errCode = XSCArchiveErrorCancelled; errMsg = @"Cancelled."; goto fail;
         }
         if (seen > kXSCMaxEntryCount) {
-            free(cdBuf); free(list.items); xscArenaFree(&arena); close(fd);
-            if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"Archive exceeds maximum entry limit.");
-            return nil;
+            errMsg = @"Archive exceeds maximum entry limit."; goto fail;
         }
         if (xscReadU32LE(cdBuf + cur) != 0x02014B50U) {
-            free(cdBuf); free(list.items); xscArenaFree(&arena); close(fd);
-            if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"Corrupt ZIP central directory header.");
-            return nil;
+            errMsg = @"Corrupt ZIP central directory header."; goto fail;
         }
 
         uint16_t gpFlags = xscReadU16LE(cdBuf + cur + 8);
@@ -1233,9 +1271,7 @@ static void xscParsePaxRecords(const uint8_t *buf,
 
         size_t entrySize = (size_t)46 + nameLen + extraLen + commentLen;
         if (entrySize > end - cur) {
-            free(cdBuf); free(list.items); xscArenaFree(&arena); close(fd);
-            if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"Truncated ZIP central directory entry.");
-            return nil;
+            errMsg = @"Truncated ZIP central directory entry."; goto fail;
         }
         size_t next = cur + entrySize;
 
@@ -1244,9 +1280,7 @@ static void xscParsePaxRecords(const uint8_t *buf,
         size_t trimmedLen = 0;
         XSCPathCheck pchk = xscValidateArchivePath(rawName, nameLen, &trimmed, &trimmedLen);
         if (pchk == XSCPathUnsafe) {
-            free(cdBuf); free(list.items); xscArenaFree(&arena); close(fd);
-            if (error) *error = xscMakeError(XSCArchiveErrorUnsafePath, @"Archive contains an unsafe path.");
-            return nil;
+            errCode = XSCArchiveErrorUnsafePath; errMsg = @"Archive contains an unsafe path."; goto fail;
         }
 
         uint32_t unixMode = extAttr >> 16;
@@ -1254,14 +1288,11 @@ static void xscParsePaxRecords(const uint8_t *buf,
 
         if (pchk == XSCPathOK && !isSymlink && xscIsImagePathBytes(trimmed, trimmedLen)) {
             if ((gpFlags & 0x0001U) != 0) {
-                free(cdBuf); free(list.items); xscArenaFree(&arena); close(fd);
-                if (error) *error = xscMakeError(XSCArchiveErrorEncrypted, @"Encrypted ZIP archives are not supported.");
-                return nil;
+                errCode = XSCArchiveErrorEncrypted; errMsg = @"Encrypted ZIP archives are not supported."; goto fail;
             }
             if (method != 0 && method != 8) {
-                free(cdBuf); free(list.items); xscArenaFree(&arena); close(fd);
                 *needsFallback = YES;
-                return nil;
+                goto fail;
             }
 
             // Parse Zip64 extra field (header ID 0x0001) whenever a 32-bit field is saturated.
@@ -1295,9 +1326,7 @@ static void xscParsePaxRecords(const uint8_t *buf,
 
             if (uncompSize > kXSCMaxPageBytes || compSize > kXSCMaxPageBytes ||
                 compSize > fileSize || localOff >= fileSize) {
-                free(cdBuf); free(list.items); xscArenaFree(&arena); close(fd);
-                if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"ZIP entry exceeds safe size bounds.");
-                return nil;
+                errMsg = @"ZIP entry exceeds safe size bounds."; goto fail;
             }
 
             XSCEntry e = {0};
@@ -1307,36 +1336,40 @@ static void xscParsePaxRecords(const uint8_t *buf,
             e.uncompressedSize = uncompSize;
             if (!xscArenaAppend2(&arena, "", 0, trimmed, trimmedLen, &e.nameOffset, &e.nameLen) ||
                 !xscEntryListAppend(&list, e)) {
-                free(cdBuf); free(list.items); xscArenaFree(&arena); close(fd);
-                if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory.");
-                return nil;
+                errCode = XSCArchiveErrorIOFailure; errMsg = @"Out of memory."; goto fail;
             }
         }
         cur = next;
     }
     free(cdBuf);
+    cdBuf = NULL;
 
     if (list.count == 0) {
-        free(list.items); xscArenaFree(&arena); close(fd);
-        if (error) *error = xscMakeError(XSCArchiveErrorNoImages, @"No readable images were found in this book.");
-        return nil;
+        errCode = XSCArchiveErrorNoImages; errMsg = @"No readable images were found in this book."; goto fail;
     }
 
     qsort_r(list.items, list.count, sizeof(XSCEntry), &arena, xscCompareEntries);
 
-    XSCBook *book = [[XSCBook alloc] initWithSourceURL:url
-                                                  kind:XSCBookKindZip
-                                                 arena:arena
-                                               entries:list.items
-                                             pageCount:list.count];
+    book = [[XSCBook alloc] initWithSourceURL:url
+                                         kind:XSCBookKindZip
+                                        arena:arena
+                                      entries:list.items
+                                    pageCount:list.count];
     if (!book) {
-        free(list.items); xscArenaFree(&arena); close(fd);
-        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory.");
-        return nil;
+        errCode = XSCArchiveErrorIOFailure; errMsg = @"Out of memory."; goto fail;
     }
     book->_fd = fd;
     book->_fileSize = fileSize;
     return book;
+
+fail:
+    free(tail);
+    free(cdBuf);
+    free(list.items);
+    xscArenaFree(&arena);
+    if (fd >= 0) close(fd);
+    if (errMsg) xscSetError(error, errCode, errMsg);
+    return nil;
 }
 
 #pragma mark - Zero-Extraction TAR / CBT Backend (pread Offset Scan)
@@ -1351,81 +1384,65 @@ static void xscParsePaxRecords(const uint8_t *buf,
                                path:(const char *)path
                          cancelFlag:(nullable const _Atomic(bool) *)cancelFlag
                       needsFallback:(BOOL *)needsFallback
-                              error:(NSError * _Nullable * _Nullable)error {
+                              error:(NSError * _Nullable * _Nullable)error __attribute__((objc_direct)) {
     int fd = open(path, O_RDONLY | O_NONBLOCK);
+    XSCByteArena arena = {0};
+    XSCEntryList list = {0};
+    char *nextLongName = NULL;
+    XSCArchiveErrorCode errCode = XSCArchiveErrorCorruptArchive;
+    NSString *errMsg = nil;
+    XSCBook *book = nil;
+
     if (fd < 0) {
-        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Could not open archive file.");
-        return nil;
+        errCode = XSCArchiveErrorIOFailure; errMsg = @"Could not open archive file."; goto fail;
     }
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
-        close(fd);
-        if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"The archive is not a regular file.");
-        return nil;
+        errMsg = @"The archive is not a regular file."; goto fail;
     }
     uint64_t fileSize = (uint64_t)st.st_size;
     if (fileSize < 512) {
-        close(fd);
-        if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"The archive is truncated or not a TAR file.");
-        return nil;
+        errMsg = @"The archive is truncated or not a TAR file."; goto fail;
     }
 
     uint8_t blk[512];
     if (!xscPreadAll(fd, blk, 512, 0)) {
-        close(fd);
-        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Failed reading TAR header.");
-        return nil;
+        errCode = XSCArchiveErrorIOFailure; errMsg = @"Failed reading TAR header."; goto fail;
     }
     if (!xscIsZeroBlock512(blk) && !xscVerifyTarChecksum(blk)) {
-        close(fd);
         *needsFallback = YES;
-        return nil;
+        goto fail;
     }
 
-    XSCByteArena arena = {0};
     if (!xscArenaInit(&arena, 8192)) {
-        close(fd);
-        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory.");
-        return nil;
+        errCode = XSCArchiveErrorIOFailure; errMsg = @"Out of memory."; goto fail;
     }
-    XSCEntryList list = {0};
 
     uint64_t offset = 0;
     uint64_t seen = 0;
-    char *nextLongName = NULL;
     size_t nextLongNameLen = 0;
     bool nextHasPaxSize = false;
     uint64_t nextPaxSize = 0;
 
     while (offset <= fileSize && fileSize - offset >= 512) {
         if ((++seen & 255) == 0 && xscIsCancelled(cancelFlag)) {
-            free(nextLongName); free(list.items); xscArenaFree(&arena); close(fd);
-            if (error) *error = xscMakeError(XSCArchiveErrorCancelled, @"Cancelled.");
-            return nil;
+            errCode = XSCArchiveErrorCancelled; errMsg = @"Cancelled."; goto fail;
         }
         if (seen > kXSCMaxEntryCount) {
-            free(nextLongName); free(list.items); xscArenaFree(&arena); close(fd);
-            if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"Archive exceeds maximum entry limit.");
-            return nil;
+            errMsg = @"Archive exceeds maximum entry limit."; goto fail;
         }
         if (offset > 0 && !xscPreadAll(fd, blk, 512, (off_t)offset)) {
-            free(nextLongName); free(list.items); xscArenaFree(&arena); close(fd);
-            if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"Unexpected EOF in TAR archive.");
-            return nil;
+            errMsg = @"Unexpected EOF in TAR archive."; goto fail;
         }
         if (xscIsZeroBlock512(blk)) break;
 
         if (!xscVerifyTarChecksum(blk)) {
-            free(nextLongName); free(list.items); xscArenaFree(&arena); close(fd);
-            if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"Invalid TAR header checksum.");
-            return nil;
+            errMsg = @"Invalid TAR header checksum."; goto fail;
         }
 
         uint64_t size = 0;
         if (!xscParseTarOctalOrBase256(blk + 124, 12, &size)) {
-            free(nextLongName); free(list.items); xscArenaFree(&arena); close(fd);
-            if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"Invalid TAR entry size.");
-            return nil;
+            errMsg = @"Invalid TAR entry size."; goto fail;
         }
         if (nextHasPaxSize) {
             size = nextPaxSize;
@@ -1435,9 +1452,7 @@ static void xscParsePaxRecords(const uint8_t *buf,
         uint64_t dataOff = offset + 512;
         // Validate bounds BEFORE rounding `size` up to 512 so `size + 511` can never wrap.
         if (size > fileSize || dataOff > fileSize - size) {
-            free(nextLongName); free(list.items); xscArenaFree(&arena); close(fd);
-            if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"TAR entry extends past end of file.");
-            return nil;
+            errMsg = @"TAR entry extends past end of file."; goto fail;
         }
         uint64_t padded = (size + 511ULL) & ~511ULL;
 
@@ -1449,9 +1464,7 @@ static void xscParsePaxRecords(const uint8_t *buf,
                 char *buf = (char *)malloc((size_t)size + 1);
                 if (!buf || !xscPreadAll(fd, buf, (size_t)size, (off_t)dataOff)) {
                     free(buf);
-                    free(nextLongName); free(list.items); xscArenaFree(&arena); close(fd);
-                    if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"Failed reading TAR long name.");
-                    return nil;
+                    errMsg = @"Failed reading TAR long name."; goto fail;
                 }
                 buf[size] = '\0';
                 free(nextLongName);
@@ -1464,9 +1477,7 @@ static void xscParsePaxRecords(const uint8_t *buf,
                 uint8_t *pax = (uint8_t *)malloc((size_t)size);
                 if (!pax || !xscPreadAll(fd, pax, (size_t)size, (off_t)dataOff)) {
                     free(pax);
-                    free(nextLongName); free(list.items); xscArenaFree(&arena); close(fd);
-                    if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"Failed reading TAR PAX header.");
-                    return nil;
+                    errMsg = @"Failed reading TAR PAX header."; goto fail;
                 }
                 xscParsePaxRecords(pax, (size_t)size, &nextLongName, &nextLongNameLen, &nextHasPaxSize, &nextPaxSize);
                 free(pax);
@@ -1502,27 +1513,21 @@ static void xscParsePaxRecords(const uint8_t *buf,
             size_t trimmedLen = 0;
             XSCPathCheck pchk = xscValidateArchivePath(memberName, memberNameLen, &trimmed, &trimmedLen);
             if (pchk == XSCPathUnsafe) {
-                free(nextLongName); free(list.items); xscArenaFree(&arena); close(fd);
-                if (error) *error = xscMakeError(XSCArchiveErrorUnsafePath, @"Archive contains an unsafe path.");
-                return nil;
+                errCode = XSCArchiveErrorUnsafePath; errMsg = @"Archive contains an unsafe path."; goto fail;
             }
 
             // Only regular files ('0' or legacy '\0') become pages; hardlinks ('1') & symlinks ('2') are skipped.
             bool isRegular = (typeflag == '0' || typeflag == '\0');
             if (pchk == XSCPathOK && isRegular && xscIsImagePathBytes(trimmed, trimmedLen)) {
                 if (size > kXSCMaxPageBytes) {
-                    free(nextLongName); free(list.items); xscArenaFree(&arena); close(fd);
-                    if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"TAR entry exceeds safe size bounds.");
-                    return nil;
+                    errMsg = @"TAR entry exceeds safe size bounds."; goto fail;
                 }
                 XSCEntry e = {0};
                 e.dataOffset = dataOff;
                 e.uncompressedSize = size;
                 if (!xscArenaAppend2(&arena, "", 0, trimmed, trimmedLen, &e.nameOffset, &e.nameLen) ||
                     !xscEntryListAppend(&list, e)) {
-                    free(nextLongName); free(list.items); xscArenaFree(&arena); close(fd);
-                    if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory.");
-                    return nil;
+                    errCode = XSCArchiveErrorIOFailure; errMsg = @"Out of memory."; goto fail;
                 }
             }
 
@@ -1536,28 +1541,33 @@ static void xscParsePaxRecords(const uint8_t *buf,
     }
 
     free(nextLongName);
+    nextLongName = NULL;
 
     if (list.count == 0) {
-        free(list.items); xscArenaFree(&arena); close(fd);
-        if (error) *error = xscMakeError(XSCArchiveErrorNoImages, @"No readable images were found in this book.");
-        return nil;
+        errCode = XSCArchiveErrorNoImages; errMsg = @"No readable images were found in this book."; goto fail;
     }
 
     qsort_r(list.items, list.count, sizeof(XSCEntry), &arena, xscCompareEntries);
 
-    XSCBook *book = [[XSCBook alloc] initWithSourceURL:url
-                                                  kind:XSCBookKindTar
-                                                 arena:arena
-                                               entries:list.items
-                                             pageCount:list.count];
+    book = [[XSCBook alloc] initWithSourceURL:url
+                                         kind:XSCBookKindTar
+                                        arena:arena
+                                      entries:list.items
+                                    pageCount:list.count];
     if (!book) {
-        free(list.items); xscArenaFree(&arena); close(fd);
-        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory.");
-        return nil;
+        errCode = XSCArchiveErrorIOFailure; errMsg = @"Out of memory."; goto fail;
     }
     book->_fd = fd;
     book->_fileSize = fileSize;
     return book;
+
+fail:
+    free(nextLongName);
+    free(list.items);
+    xscArenaFree(&arena);
+    if (fd >= 0) close(fd);
+    if (errMsg) xscSetError(error, errCode, errMsg);
+    return nil;
 }
 
 #pragma mark - In-Process libarchive Backend (CBR / RAR4 / RAR5 / CB7 / 7z / Exotic)
@@ -1572,34 +1582,43 @@ static void xscParsePaxRecords(const uint8_t *buf,
 + (nullable instancetype)openLibarchiveURL:(NSURL *)url
                                       path:(const char *)path
                                 cancelFlag:(nullable const _Atomic(bool) *)cancelFlag
-                                     error:(NSError * _Nullable * _Nullable)error {
+                                     error:(NSError * _Nullable * _Nullable)error __attribute__((objc_direct)) {
+#if !XSC_ENABLE_LIBARCHIVE
+    (void)url;
+    (void)path;
+    (void)cancelFlag;
+    xscSetError(error, XSCArchiveErrorUnsupportedFormat,
+                @"CBR/CB7/exotic archives are disabled in App Store builds.");
+    return nil;
+#else
     struct archive *a = archive_read_new();
+    XSCByteArena arena = {0};
+    XSCEntryList list = {0};
+    char *spillDir = NULL;
+    int spillFd = -1;
+    XSCArchiveErrorCode errCode = XSCArchiveErrorCorruptArchive;
+    NSString *errMsg = nil;
+    NSMutableArray<NSData *> *payloads = nil;
+    XSCBook *book = nil;
+
     if (!a) {
-        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Could not initialize archive reader.");
-        return nil;
+        errCode = XSCArchiveErrorIOFailure; errMsg = @"Could not initialize archive reader."; goto fail;
     }
     archive_read_support_format_all(a);
     archive_read_support_filter_all(a);
 
     if (archive_read_open_filename(a, path, 65536) != kArchiveOK) {
         const char *msg = archive_error_string(a);
-        NSString *desc = msg ? [NSString stringWithUTF8String:msg] : @"The archive could not be opened.";
-        archive_read_free(a);
-        if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, desc ?: @"The archive could not be opened.");
-        return nil;
+        errMsg = (msg ? [NSString stringWithUTF8String:msg] : nil) ?: @"The archive could not be opened.";
+        goto fail;
     }
 
-    XSCByteArena arena = {0};
     if (!xscArenaInit(&arena, 8192)) {
-        archive_read_free(a);
-        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory.");
-        return nil;
+        errCode = XSCArchiveErrorIOFailure; errMsg = @"Out of memory."; goto fail;
     }
-    XSCEntryList list = {0};
-    NSMutableArray<NSData *> *payloads = [NSMutableArray array];
+    payloads = [NSMutableArray array];
     uint64_t totalMemoryBytes = 0;
     uint64_t seen = 0;
-    char *spillDir = NULL;
     uint32_t spillCounter = 0;
 
     uint8_t chunk[65536];
@@ -1608,16 +1627,10 @@ static void xscParsePaxRecords(const uint8_t *buf,
 
     while ((rc = archive_read_next_header(a, &entry)) == kArchiveOK || rc == kArchiveWarn) {
         if (xscIsCancelled(cancelFlag)) {
-            archive_read_free(a); free(list.items); xscArenaFree(&arena);
-            if (spillDir) { xscRemoveTreeAtPath(spillDir); free(spillDir); }
-            if (error) *error = xscMakeError(XSCArchiveErrorCancelled, @"Cancelled.");
-            return nil;
+            errCode = XSCArchiveErrorCancelled; errMsg = @"Cancelled."; goto fail;
         }
         if (++seen > kXSCMaxEntryCount) {
-            archive_read_free(a); free(list.items); xscArenaFree(&arena);
-            if (spillDir) { xscRemoveTreeAtPath(spillDir); free(spillDir); }
-            if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"Archive exceeds maximum entry limit.");
-            return nil;
+            errMsg = @"Archive exceeds maximum entry limit."; goto fail;
         }
 
         const char *rawName = archive_entry_pathname_utf8(entry);
@@ -1628,10 +1641,7 @@ static void xscParsePaxRecords(const uint8_t *buf,
         size_t trimmedLen = 0;
         XSCPathCheck pchk = xscValidateArchivePath(rawName ?: "", rawLen, &trimmed, &trimmedLen);
         if (pchk == XSCPathUnsafe) {
-            archive_read_free(a); free(list.items); xscArenaFree(&arena);
-            if (spillDir) { xscRemoveTreeAtPath(spillDir); free(spillDir); }
-            if (error) *error = xscMakeError(XSCArchiveErrorUnsafePath, @"Archive contains an unsafe path.");
-            return nil;
+            errCode = XSCArchiveErrorUnsafePath; errMsg = @"Archive contains an unsafe path."; goto fail;
         }
 
         mode_t ft = archive_entry_filetype(entry);
@@ -1644,22 +1654,15 @@ static void xscParsePaxRecords(const uint8_t *buf,
         }
 
         if (archive_entry_is_encrypted(entry) > 0) {
-            archive_read_free(a); free(list.items); xscArenaFree(&arena);
-            if (spillDir) { xscRemoveTreeAtPath(spillDir); free(spillDir); }
-            if (error) *error = xscMakeError(XSCArchiveErrorEncrypted, @"Encrypted archives are not supported.");
-            return nil;
+            errCode = XSCArchiveErrorEncrypted; errMsg = @"Encrypted archives are not supported."; goto fail;
         }
 
         int64_t declaredSize = archive_entry_size(entry);
         if (declaredSize > (int64_t)kXSCMaxPageBytes) {
-            archive_read_free(a); free(list.items); xscArenaFree(&arena);
-            if (spillDir) { xscRemoveTreeAtPath(spillDir); free(spillDir); }
-            if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"Archive entry exceeds safe size bounds.");
-            return nil;
+            errMsg = @"Archive entry exceeds safe size bounds."; goto fail;
         }
 
         bool spillThis = (totalMemoryBytes > kXSCMaxInMemoryArchiveBytes);
-        int spillFd = -1;
         uint32_t spillID = 0;
         NSMutableData *memData = nil;
 
@@ -1667,9 +1670,7 @@ static void xscParsePaxRecords(const uint8_t *buf,
             if (!spillDir) {
                 const char *root = xscSpillWorkspaceRoot();
                 if (!root || root[0] == '\0') {
-                    archive_read_free(a); free(list.items); xscArenaFree(&arena);
-                    if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Could not initialize temporary workspace.");
-                    return nil;
+                    errCode = XSCArchiveErrorIOFailure; errMsg = @"Could not initialize temporary workspace."; goto fail;
                 }
                 NSString *bookSpill = [[NSString stringWithUTF8String:root]
                     stringByAppendingPathComponent:[NSUUID UUID].UUIDString];
@@ -1678,33 +1679,23 @@ static void xscParsePaxRecords(const uint8_t *buf,
                                                                           attributes:nil
                                                                                error:nil];
                 if (!created) {
-                    archive_read_free(a); free(list.items); xscArenaFree(&arena);
-                    if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Could not create temporary spill directory.");
-                    return nil;
+                    errCode = XSCArchiveErrorIOFailure; errMsg = @"Could not create temporary spill directory."; goto fail;
                 }
                 spillDir = strdup(bookSpill.fileSystemRepresentation);
                 if (!spillDir) {
                     xscRemoveTreeAtPath(bookSpill.fileSystemRepresentation);
-                    archive_read_free(a); free(list.items); xscArenaFree(&arena);
-                    if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory.");
-                    return nil;
+                    errCode = XSCArchiveErrorIOFailure; errMsg = @"Out of memory."; goto fail;
                 }
             }
             spillID = spillCounter++;
             char spillPath[PATH_MAX];
             int pathLen = snprintf(spillPath, sizeof(spillPath), "%s/%u.bin", spillDir, spillID);
             if (pathLen <= 0 || (size_t)pathLen >= sizeof(spillPath)) {
-                archive_read_free(a); free(list.items); xscArenaFree(&arena);
-                xscRemoveTreeAtPath(spillDir); free(spillDir);
-                if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Temporary spill path too long.");
-                return nil;
+                errCode = XSCArchiveErrorIOFailure; errMsg = @"Temporary spill path too long."; goto fail;
             }
             spillFd = open(spillPath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
             if (spillFd < 0) {
-                archive_read_free(a); free(list.items); xscArenaFree(&arena);
-                xscRemoveTreeAtPath(spillDir); free(spillDir);
-                if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Could not create temporary spill file.");
-                return nil;
+                errCode = XSCArchiveErrorIOFailure; errMsg = @"Could not create temporary spill file."; goto fail;
             }
         } else {
             // Cap initial preallocation so a corrupt header claiming 250 MiB cannot force
@@ -1719,19 +1710,11 @@ static void xscParsePaxRecords(const uint8_t *buf,
         ssize_t n;
         while ((n = archive_read_data(a, chunk, sizeof(chunk))) > 0) {
             if (xscIsCancelled(cancelFlag)) {
-                if (spillFd >= 0) close(spillFd);
-                archive_read_free(a); free(list.items); xscArenaFree(&arena);
-                if (spillDir) { xscRemoveTreeAtPath(spillDir); free(spillDir); }
-                if (error) *error = xscMakeError(XSCArchiveErrorCancelled, @"Cancelled.");
-                return nil;
+                errCode = XSCArchiveErrorCancelled; errMsg = @"Cancelled."; goto fail;
             }
             pageBytes += (uint64_t)n;
             if (pageBytes > kXSCMaxPageBytes) {
-                if (spillFd >= 0) close(spillFd);
-                archive_read_free(a); free(list.items); xscArenaFree(&arena);
-                if (spillDir) { xscRemoveTreeAtPath(spillDir); free(spillDir); }
-                if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"Decompressed page exceeds safe limit.");
-                return nil;
+                errMsg = @"Decompressed page exceeds safe limit."; goto fail;
             }
             if (spillFd >= 0) {
                 size_t written = 0;
@@ -1739,11 +1722,7 @@ static void xscParsePaxRecords(const uint8_t *buf,
                     ssize_t w = write(spillFd, chunk + written, (size_t)n - written);
                     if (w < 0) {
                         if (errno == EINTR) continue;
-                        close(spillFd);
-                        archive_read_free(a); free(list.items); xscArenaFree(&arena);
-                        if (spillDir) { xscRemoveTreeAtPath(spillDir); free(spillDir); }
-                        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Failed writing temporary spill file.");
-                        return nil;
+                        errCode = XSCArchiveErrorIOFailure; errMsg = @"Failed writing temporary spill file."; goto fail;
                     }
                     written += (size_t)w;
                 }
@@ -1751,15 +1730,15 @@ static void xscParsePaxRecords(const uint8_t *buf,
                 [memData appendBytes:chunk length:(NSUInteger)n];
             }
         }
-        if (spillFd >= 0) close(spillFd);
+        if (spillFd >= 0) {
+            close(spillFd);
+            spillFd = -1;
+        }
 
         if (n < 0) {
             const char *msg = archive_error_string(a);
-            NSString *desc = msg ? [NSString stringWithUTF8String:msg] : @"Failed decompressing archive entry.";
-            archive_read_free(a); free(list.items); xscArenaFree(&arena);
-            if (spillDir) { xscRemoveTreeAtPath(spillDir); free(spillDir); }
-            if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, desc ?: @"Failed decompressing archive entry.");
-            return nil;
+            errMsg = (msg ? [NSString stringWithUTF8String:msg] : nil) ?: @"Failed decompressing archive entry.";
+            goto fail;
         }
 
         XSCEntry e = {0};
@@ -1776,47 +1755,49 @@ static void xscParsePaxRecords(const uint8_t *buf,
 
         if (!xscArenaAppend2(&arena, "", 0, trimmed, trimmedLen, &e.nameOffset, &e.nameLen) ||
             !xscEntryListAppend(&list, e)) {
-            archive_read_free(a); free(list.items); xscArenaFree(&arena);
-            if (spillDir) { xscRemoveTreeAtPath(spillDir); free(spillDir); }
-            if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory.");
-            return nil;
+            errCode = XSCArchiveErrorIOFailure; errMsg = @"Out of memory."; goto fail;
         }
     }
 
     if (rc != kArchiveEOF) {
         const char *msg = archive_error_string(a);
-        NSString *desc = msg ? [NSString stringWithUTF8String:msg] : @"The archive could not be read.";
-        archive_read_free(a); free(list.items); xscArenaFree(&arena);
-        if (spillDir) { xscRemoveTreeAtPath(spillDir); free(spillDir); }
-        if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, desc ?: @"The archive could not be read.");
-        return nil;
+        errMsg = (msg ? [NSString stringWithUTF8String:msg] : nil) ?: @"The archive could not be read.";
+        goto fail;
     }
 
     archive_read_free(a);
+    a = NULL;
 
     if (list.count == 0) {
-        free(list.items); xscArenaFree(&arena);
-        if (spillDir) { xscRemoveTreeAtPath(spillDir); free(spillDir); }
-        if (error) *error = xscMakeError(XSCArchiveErrorNoImages, @"No readable images were found in this book.");
-        return nil;
+        errCode = XSCArchiveErrorNoImages; errMsg = @"No readable images were found in this book."; goto fail;
     }
 
     qsort_r(list.items, list.count, sizeof(XSCEntry), &arena, xscCompareEntries);
 
-    XSCBook *book = [[XSCBook alloc] initWithSourceURL:url
-                                                  kind:XSCBookKindLibarchive
-                                                 arena:arena
-                                               entries:list.items
-                                             pageCount:list.count];
+    book = [[XSCBook alloc] initWithSourceURL:url
+                                         kind:XSCBookKindLibarchive
+                                        arena:arena
+                                      entries:list.items
+                                    pageCount:list.count];
     if (!book) {
-        free(list.items); xscArenaFree(&arena);
-        if (spillDir) { xscRemoveTreeAtPath(spillDir); free(spillDir); }
-        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory.");
-        return nil;
+        errCode = XSCArchiveErrorIOFailure; errMsg = @"Out of memory."; goto fail;
     }
     book->_memoryPayloads = [payloads copy];
     book->_spillDir = spillDir;
     return book;
+
+fail:
+    if (spillFd >= 0) close(spillFd);
+    if (a) archive_read_free(a);
+    free(list.items);
+    xscArenaFree(&arena);
+    if (spillDir) {
+        xscRemoveTreeAtPath(spillDir);
+        free(spillDir);
+    }
+    if (errMsg) xscSetError(error, errCode, errMsg);
+    return nil;
+#endif
 }
 
 #pragma mark - Adjacent Volume Discovery
@@ -1985,7 +1966,7 @@ static int xscCompareSiblings(void *thunk, const void *lhsPtr, const void *rhsPt
 - (nullable NSData *)copyPageDataAtIndex:(NSUInteger)index
                                    error:(NSError * _Nullable * _Nullable)error {
     if (index >= _pageCount) {
-        if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Page index out of bounds.");
+        xscSetError(error, XSCArchiveErrorIOFailure, @"Page index out of bounds.");
         return nil;
     }
     XSCEntry e = _entries[index];
@@ -1997,7 +1978,7 @@ static int xscCompareSiblings(void *thunk, const void *lhsPtr, const void *rhsPt
             char stackBuf[PATH_MAX];
             char *pathBuf = (fullLen + 1 <= sizeof(stackBuf)) ? stackBuf : (char *)malloc(fullLen + 1);
             if (!pathBuf) {
-                if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory.");
+                xscSetError(error, XSCArchiveErrorIOFailure, @"Out of memory.");
                 return nil;
             }
             xscJoinPath(pathBuf, fullLen + 1, _rootDir, _rootDirLen, _arena.buf + e.nameOffset, e.nameLen);
@@ -2005,47 +1986,41 @@ static int xscCompareSiblings(void *thunk, const void *lhsPtr, const void *rhsPt
             int fd = open(pathBuf, O_RDONLY | O_NOFOLLOW);
             if (pathBuf != stackBuf) free(pathBuf);
             if (fd < 0) {
-                if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Could not open page file.");
+                xscSetError(error, XSCArchiveErrorIOFailure, @"Could not open page file.");
                 return nil;
             }
             struct stat st;
             if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
                 (uint64_t)st.st_size > kXSCMaxPageBytes) {
                 close(fd);
-                if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Page file is unreadable.");
+                xscSetError(error, XSCArchiveErrorIOFailure, @"Page file is unreadable.");
                 return nil;
             }
-            size_t sz = (size_t)st.st_size;
-            NSMutableData *data = [NSMutableData dataWithLength:sz];
-            if (sz > 0 && !xscPreadAll(fd, data.mutableBytes, sz, 0)) {
-                close(fd);
-                if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Failed reading page file.");
-                return nil;
-            }
+            NSData *data = xscReadExactToData(fd, 0, (size_t)st.st_size, error, @"Failed reading page file.");
             close(fd);
             return data;
         }
 
         case XSCBookKindZip: {
             if (e.uncompressedSize > kXSCMaxPageBytes) {
-                if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"ZIP page exceeds safe size bounds.");
+                xscSetError(error, XSCArchiveErrorCorruptArchive, @"ZIP page exceeds safe size bounds.");
                 return nil;
             }
             uint8_t lfh[30];
             if (e.dataOffset > _fileSize || _fileSize - e.dataOffset < 30 ||
                 !xscPreadAll(_fd, lfh, 30, (off_t)e.dataOffset) ||
                 xscReadU32LE(lfh) != 0x04034B50U) {
-                if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"Invalid ZIP local file header.");
+                xscSetError(error, XSCArchiveErrorCorruptArchive, @"Invalid ZIP local file header.");
                 return nil;
             }
             uint64_t lfhHeaderBytes = 30ULL + xscReadU16LE(lfh + 26) + xscReadU16LE(lfh + 28);
             if (lfhHeaderBytes > _fileSize - e.dataOffset) {
-                if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"ZIP page extends past end of file.");
+                xscSetError(error, XSCArchiveErrorCorruptArchive, @"ZIP page extends past end of file.");
                 return nil;
             }
             uint64_t payloadOff = e.dataOffset + lfhHeaderBytes;
             if (e.compressedSize > _fileSize - payloadOff) {
-                if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"ZIP page extends past end of file.");
+                xscSetError(error, XSCArchiveErrorCorruptArchive, @"ZIP page extends past end of file.");
                 return nil;
             }
 
@@ -2055,92 +2030,112 @@ static int xscCompareSiblings(void *thunk, const void *lhsPtr, const void *rhsPt
 
             if (e.compressionMethod == 0) {
                 if (e.uncompressedSize > _fileSize - payloadOff) {
-                    if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"Truncated STORE ZIP entry.");
+                    xscSetError(error, XSCArchiveErrorCorruptArchive, @"Truncated STORE ZIP entry.");
                     return nil;
                 }
-                NSMutableData *out = [NSMutableData dataWithLength:(NSUInteger)e.uncompressedSize];
-                if (!xscPreadAll(_fd, out.mutableBytes, (size_t)e.uncompressedSize, (off_t)payloadOff)) {
-                    if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Failed reading ZIP page.");
-                    return nil;
-                }
-                return out;
+                return xscReadExactToData(_fd, (off_t)payloadOff, (size_t)e.uncompressedSize,
+                                          error, @"Failed reading ZIP page.");
             }
 
             if (e.compressionMethod == 8) {
                 if (e.compressedSize == 0 || e.compressedSize > kXSCMaxPageBytes) {
-                    if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"Invalid compressed ZIP entry size.");
+                    xscSetError(error, XSCArchiveErrorCorruptArchive, @"Invalid compressed ZIP entry size.");
                     return nil;
                 }
                 uint8_t *compBuf = (uint8_t *)malloc((size_t)e.compressedSize);
                 if (!compBuf) {
-                    if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Out of memory.");
+                    xscSetError(error, XSCArchiveErrorIOFailure, @"Out of memory.");
                     return nil;
                 }
                 if (!xscPreadAll(_fd, compBuf, (size_t)e.compressedSize, (off_t)payloadOff)) {
                     free(compBuf);
-                    if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Failed reading compressed ZIP page.");
+                    xscSetError(error, XSCArchiveErrorIOFailure, @"Failed reading compressed ZIP page.");
                     return nil;
                 }
 
                 /*
                  Decompress with streaming libcompression (COMPRESSION_ZLIB is raw
-                 RFC 1951 DEFLATE). Bounding dst_size to uncompressedSize and
-                 probing with a 1-byte sentinel if status == OK catches both
-                 exact-fit streams whose final EOB symbol needs one extra pump
-                 AND zip bombs that lie about uncompressedSize.
+                 RFC 1951 DEFLATE). `compression_stream_process` may yield
+                 COMPRESSION_STATUS_OK before reaching END (e.g. after 128 KiB on
+                 high-ratio payloads), so loop until END or dst_size == 0.
+                 Bounding dst_size to uncompressedSize and pumping a 1-byte
+                 sentinel when status == OK catches both exact-fit streams whose
+                 final EOB symbol needs an extra pump AND zip bombs that lie
+                 about uncompressedSize.
                  */
-                NSMutableData *out = [NSMutableData dataWithLength:(NSUInteger)e.uncompressedSize];
+                size_t outSz = (size_t)e.uncompressedSize;
+                uint8_t *outBuf = (uint8_t *)malloc(outSz);
+                if (!outBuf) {
+                    free(compBuf);
+                    xscSetError(error, XSCArchiveErrorIOFailure, @"Out of memory.");
+                    return nil;
+                }
                 compression_stream stream;
                 if (compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) != COMPRESSION_STATUS_OK) {
+                    free(outBuf);
                     free(compBuf);
-                    if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Could not initialize decompressor.");
+                    xscSetError(error, XSCArchiveErrorIOFailure, @"Could not initialize decompressor.");
                     return nil;
                 }
                 stream.src_ptr = compBuf;
                 stream.src_size = (size_t)e.compressedSize;
-                stream.dst_ptr = (uint8_t *)out.mutableBytes;
-                stream.dst_size = (size_t)e.uncompressedSize;
+                stream.dst_ptr = outBuf;
+                stream.dst_size = outSz;
 
-                compression_status status = compression_stream_process(&stream, COMPRESSION_STREAM_FINALIZE);
-                size_t produced = (size_t)e.uncompressedSize - stream.dst_size;
+                compression_status status;
+                do {
+                    size_t prevSrc = stream.src_size;
+                    size_t prevDst = stream.dst_size;
+                    status = compression_stream_process(&stream, COMPRESSION_STREAM_FINALIZE);
+                    if (status == COMPRESSION_STATUS_OK &&
+                        stream.src_size == prevSrc &&
+                        stream.dst_size == prevDst) {
+                        break;
+                    }
+                } while (status == COMPRESSION_STATUS_OK && stream.dst_size > 0);
+                size_t produced = outSz - stream.dst_size;
 
                 bool overflowed = false;
                 if (status == COMPRESSION_STATUS_OK && stream.dst_size == 0) {
                     uint8_t sentinel = 0;
                     stream.dst_ptr = &sentinel;
                     stream.dst_size = 1;
-                    status = compression_stream_process(&stream, COMPRESSION_STREAM_FINALIZE);
-                    if (stream.dst_size != 1) {
-                        overflowed = true;
-                    }
+                    do {
+                        size_t prevSrc = stream.src_size;
+                        status = compression_stream_process(&stream, COMPRESSION_STREAM_FINALIZE);
+                        if (stream.dst_size != 1) {
+                            overflowed = true;
+                            break;
+                        }
+                        if (status == COMPRESSION_STATUS_OK && stream.src_size == prevSrc) {
+                            break;
+                        }
+                    } while (status == COMPRESSION_STATUS_OK);
                 }
 
                 compression_stream_destroy(&stream);
                 free(compBuf);
 
-                if (overflowed || status != COMPRESSION_STATUS_END || produced != (size_t)e.uncompressedSize) {
-                    if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"Failed decompressing ZIP page.");
+                if (overflowed || status != COMPRESSION_STATUS_END || produced != outSz) {
+                    free(outBuf);
+                    xscSetError(error, XSCArchiveErrorCorruptArchive, @"Failed decompressing ZIP page.");
                     return nil;
                 }
-                return out;
+                return [NSData dataWithBytesNoCopy:outBuf length:outSz freeWhenDone:YES];
             }
 
-            if (error) *error = xscMakeError(XSCArchiveErrorUnsupportedFormat, @"Unsupported ZIP compression method.");
+            xscSetError(error, XSCArchiveErrorUnsupportedFormat, @"Unsupported ZIP compression method.");
             return nil;
         }
 
         case XSCBookKindTar: {
             if (e.uncompressedSize == 0) return [NSData data];
             if (e.dataOffset > _fileSize || e.uncompressedSize > _fileSize - e.dataOffset) {
-                if (error) *error = xscMakeError(XSCArchiveErrorCorruptArchive, @"TAR page extends past end of file.");
+                xscSetError(error, XSCArchiveErrorCorruptArchive, @"TAR page extends past end of file.");
                 return nil;
             }
-            NSMutableData *out = [NSMutableData dataWithLength:(NSUInteger)e.uncompressedSize];
-            if (!xscPreadAll(_fd, out.mutableBytes, (size_t)e.uncompressedSize, (off_t)e.dataOffset)) {
-                if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Failed reading TAR page.");
-                return nil;
-            }
-            return out;
+            return xscReadExactToData(_fd, (off_t)e.dataOffset, (size_t)e.uncompressedSize,
+                                      error, @"Failed reading TAR page.");
         }
 
         case XSCBookKindLibarchive: {
@@ -2148,32 +2143,28 @@ static int xscCompareSiblings(void *thunk, const void *lhsPtr, const void *rhsPt
                 if (e.payloadIndex < _memoryPayloads.count) {
                     return _memoryPayloads[e.payloadIndex];
                 }
-                if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Missing archive payload.");
+                xscSetError(error, XSCArchiveErrorIOFailure, @"Missing archive payload.");
                 return nil;
             }
             if (!_spillDir) {
-                if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Missing temporary spill directory.");
+                xscSetError(error, XSCArchiveErrorIOFailure, @"Missing temporary spill directory.");
                 return nil;
             }
             char spillPath[PATH_MAX];
             int pathLen = snprintf(spillPath, sizeof(spillPath), "%s/%u.bin", _spillDir, e.payloadIndex);
             if (pathLen <= 0 || (size_t)pathLen >= sizeof(spillPath)) {
-                if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Spilled page path too long.");
+                xscSetError(error, XSCArchiveErrorIOFailure, @"Spilled page path too long.");
                 return nil;
             }
             int fd = open(spillPath, O_RDONLY | O_NOFOLLOW);
             if (fd < 0) {
-                if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Could not open spilled page.");
+                xscSetError(error, XSCArchiveErrorIOFailure, @"Could not open spilled page.");
                 return nil;
             }
-            NSMutableData *out = [NSMutableData dataWithLength:(NSUInteger)e.uncompressedSize];
-            if (e.uncompressedSize > 0 && !xscPreadAll(fd, out.mutableBytes, (size_t)e.uncompressedSize, 0)) {
-                close(fd);
-                if (error) *error = xscMakeError(XSCArchiveErrorIOFailure, @"Failed reading spilled page.");
-                return nil;
-            }
+            NSData *data = xscReadExactToData(fd, 0, (size_t)e.uncompressedSize,
+                                              error, @"Failed reading spilled page.");
             close(fd);
-            return out;
+            return data;
         }
     }
 }

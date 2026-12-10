@@ -1,4 +1,6 @@
 #import <AppKit/AppKit.h>
+#import <ImageIO/ImageIO.h>
+#import <IOSurface/IOSurface.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "XSCArchive.h"
 #import "XSCImageStore.h"
@@ -104,6 +106,192 @@ static void XSCApplyAppIconAsync(BOOL useAlternate) {
     });
 }
 
+#pragma mark - Page & Spread Clipboard Helpers
+
+static CGImageRef _Nullable XSCCreateOrientedCGImageFromPage(XSCDecodedPage * _Nullable page) {
+    if (!page || !page.surface) return NULL;
+    if (![page pinNonVolatile]) return NULL;
+
+    IOSurfaceRef surf = page.surface;
+    if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) != KERN_SUCCESS) {
+        return NULL;
+    }
+
+    size_t w = page.pixelWidth;
+    size_t h = page.pixelHeight;
+    size_t bpr = IOSurfaceGetBytesPerRow(surf);
+    const void *base = IOSurfaceGetBaseAddress(surf);
+    if (!base || w == 0 || h == 0 || bpr == 0) {
+        IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+        return NULL;
+    }
+
+    CGColorSpaceRef cs = page.isGrayscale
+        ? (CGColorSpaceCreateWithName(kCGColorSpaceGenericGrayGamma2_2) ?: CGColorSpaceCreateDeviceGray())
+        : (CGColorSpaceCreateWithName(kCGColorSpaceSRGB) ?: CGColorSpaceCreateDeviceRGB());
+    size_t bpp = page.isGrayscale ? 8u : 32u;
+    CGBitmapInfo bmi = page.isGrayscale
+        ? (CGBitmapInfo)kCGImageAlphaNone
+        : ((CGBitmapInfo)kCGImageAlphaPremultipliedFirst | (CGBitmapInfo)kCGBitmapByteOrder32Little);
+
+    uint32_t orient = page.exifOrientation;
+    if (orient <= 1u || orient > 8u) {
+        // Fast path: upright page — copy surface bytes once into an immutable CFData-backed CGImage.
+        NSData *pixelCopy = [NSData dataWithBytes:base length:bpr * h];
+        IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)pixelCopy);
+        CGImageRef img = provider
+            ? CGImageCreate(w, h, 8u, bpp, bpr, cs, bmi, provider, NULL, false, kCGRenderingIntentDefault)
+            : NULL;
+        if (provider) CGDataProviderRelease(provider);
+        CGColorSpaceRelease(cs);
+        return img;
+    }
+
+    // Apply EXIF orientation 2..8 into an upright bitmap context while holding the read lock.
+    CGDataProviderRef rawProv = CGDataProviderCreateWithData(NULL, base, bpr * h, NULL);
+    CGImageRef rawImg = rawProv
+        ? CGImageCreate(w, h, 8u, bpp, bpr, cs, bmi, rawProv, NULL, false, kCGRenderingIntentDefault)
+        : NULL;
+    if (rawProv) CGDataProviderRelease(rawProv);
+    if (!rawImg) {
+        IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+        CGColorSpaceRelease(cs);
+        return NULL;
+    }
+
+    BOOL swapsAxes = (orient >= 5u && orient <= 8u);
+    size_t ow = swapsAxes ? h : w;
+    size_t oh = swapsAxes ? w : h;
+    size_t outBpr = ow * (page.isGrayscale ? 1u : 4u);
+    CGContextRef ctx = CGBitmapContextCreate(NULL, ow, oh, 8u, outBpr, cs, bmi);
+    CGImageRef oriented = NULL;
+    if (ctx) {
+        CGAffineTransform t = CGAffineTransformIdentity;
+        switch (orient) {
+            case 2u: t = CGAffineTransformMake(-1,  0,  0,  1, (CGFloat)w, 0); break;
+            case 3u: t = CGAffineTransformMake(-1,  0,  0, -1, (CGFloat)w, (CGFloat)h); break;
+            case 4u: t = CGAffineTransformMake( 1,  0,  0, -1, 0,          (CGFloat)h); break;
+            case 5u: t = CGAffineTransformMake( 0, -1, -1,  0, (CGFloat)h, (CGFloat)w); break;
+            case 6u: t = CGAffineTransformMake( 0, -1,  1,  0, 0,          (CGFloat)w); break;
+            case 7u: t = CGAffineTransformMake( 0,  1,  1,  0, 0,          0); break;
+            case 8u: t = CGAffineTransformMake( 0,  1, -1,  0, (CGFloat)h, 0); break;
+            default: break;
+        }
+        CGContextConcatCTM(ctx, t);
+        CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), rawImg);
+        oriented = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+    }
+
+    CGImageRelease(rawImg);
+    IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+    CGColorSpaceRelease(cs);
+    return oriented;
+}
+
+static CGImageRef _Nullable XSCCreateSpreadCGImage(XSCDecodedPage * _Nullable leftPage,
+                                                   XSCDecodedPage * _Nullable rightPage) {
+    if (!leftPage && !rightPage) return NULL;
+    if (leftPage && !rightPage) return XSCCreateOrientedCGImageFromPage(leftPage);
+    if (!leftPage && rightPage) return XSCCreateOrientedCGImageFromPage(rightPage);
+
+    CGImageRef leftCG = XSCCreateOrientedCGImageFromPage(leftPage);
+    CGImageRef rightCG = XSCCreateOrientedCGImageFromPage(rightPage);
+    if (!leftCG && !rightCG) return NULL;
+    if (!leftCG) return rightCG;
+    if (!rightCG) return leftCG;
+
+    size_t lw = CGImageGetWidth(leftCG), lh = CGImageGetHeight(leftCG);
+    size_t rw = CGImageGetWidth(rightCG), rh = CGImageGetHeight(rightCG);
+    size_t totalW = lw + rw;
+    size_t totalH = MAX(lh, rh);
+
+    BOOL bothGray = (leftPage.isGrayscale && rightPage.isGrayscale);
+    CGColorSpaceRef cs = bothGray
+        ? (CGColorSpaceCreateWithName(kCGColorSpaceGenericGrayGamma2_2) ?: CGColorSpaceCreateDeviceGray())
+        : (CGColorSpaceCreateWithName(kCGColorSpaceSRGB) ?: CGColorSpaceCreateDeviceRGB());
+    CGBitmapInfo bmi = bothGray
+        ? (CGBitmapInfo)kCGImageAlphaNone
+        : ((CGBitmapInfo)kCGImageAlphaPremultipliedFirst | (CGBitmapInfo)kCGBitmapByteOrder32Little);
+    size_t outBpr = totalW * (bothGray ? 1u : 4u);
+
+    CGContextRef ctx = CGBitmapContextCreate(NULL, totalW, totalH, 8u, outBpr, cs, bmi);
+    CGImageRef spread = NULL;
+    if (ctx) {
+        if (lh != rh) {
+            if (bothGray) {
+                CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+            } else {
+                CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+            }
+            CGContextFillRect(ctx, CGRectMake(0, 0, (CGFloat)totalW, (CGFloat)totalH));
+        }
+        CGFloat leftY = floor(((CGFloat)totalH - (CGFloat)lh) * 0.5);
+        CGFloat rightY = floor(((CGFloat)totalH - (CGFloat)rh) * 0.5);
+        CGContextDrawImage(ctx, CGRectMake(0, leftY, (CGFloat)lw, (CGFloat)lh), leftCG);
+        CGContextDrawImage(ctx, CGRectMake((CGFloat)lw, rightY, (CGFloat)rw, (CGFloat)rh), rightCG);
+        spread = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+    }
+
+    CGColorSpaceRelease(cs);
+    CGImageRelease(leftCG);
+    CGImageRelease(rightCG);
+    return spread;
+}
+
+static void XSCCopyPagesToPasteboardAsync(XSCDecodedPage * _Nullable leftPage,
+                                          XSCDecodedPage * _Nullable rightPage) {
+    if (!leftPage && !rightPage) return;
+    NSData *singleGifData = (leftPage && !rightPage && leftPage.isAnimatedGIF)
+        ? leftPage.gifData
+        : ((!leftPage && rightPage && rightPage.isAnimatedGIF) ? rightPage.gifData : nil);
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            CGImageRef cg = XSCCreateSpreadCGImage(leftPage, rightPage);
+            if (!cg) return;
+            NSMutableData *pngData = [NSMutableData data];
+            CGImageDestinationRef dst = CGImageDestinationCreateWithData(
+                (__bridge CFMutableDataRef)pngData,
+                (__bridge CFStringRef)UTTypePNG.identifier,
+                1,
+                NULL);
+            BOOL ok = NO;
+            if (dst) {
+                CGImageDestinationAddImage(dst, cg, NULL);
+                ok = CGImageDestinationFinalize(dst);
+                CFRelease(dst);
+            }
+            CGImageRelease(cg);
+            if (!ok || pngData.length == 0) return;
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSPasteboard *pb = [NSPasteboard generalPasteboard];
+                [pb clearContents];
+                [pb setData:pngData forType:NSPasteboardTypePNG];
+                if (singleGifData.length > 0) {
+                    [pb setData:singleGifData forType:UTTypeGIF.identifier];
+                }
+            });
+        }
+    });
+}
+
+static NSButton *XSCMakeSymbolToolbarButton(NSString *symbolName,
+                                            NSString *accessibilityDesc,
+                                            id target,
+                                            SEL action) {
+    NSImage *img = [NSImage imageWithSystemSymbolName:symbolName accessibilityDescription:accessibilityDesc];
+    NSButton *btn = img
+        ? [NSButton buttonWithImage:img target:target action:action]
+        : [NSButton buttonWithTitle:accessibilityDesc target:target action:action];
+    btn.bezelStyle = NSBezelStyleTexturedRounded;
+    return btn;
+}
+
 #pragma mark - Dynamic Separator & Direct Key-Handling Window
 
 @interface XSCDividerView : NSView
@@ -121,40 +309,64 @@ static void XSCApplyAppIconAsync(BOOL useAlternate) {
 
 @end
 
-@protocol XSCKeyInterceptDelegate <NSObject>
-- (BOOL)handleDirectKeyEvent:(NSEvent *)event;
+// In Release builds (-DXSC_COMPACT_PROTOCOLS=1), omit formal runtime adoption
+// of AppKit delegate protocols so the compiler does not emit ~190 unused optional
+// protocol method descriptors, selector refs, and type encodings into __TEXT and
+// __DATA. AppKit dispatches these delegates strictly via respondsToSelector:.
+// Debug and static-analysis builds keep full formal protocol conformance for
+// compile-time signature checking.
+#if defined(XSC_COMPACT_PROTOCOLS) && XSC_COMPACT_PROTOCOLS
+#define XSC_APPKIT_PROTOCOLS(...)
+#define XSC_DELEGATE_CAST(proto, obj) ((id<proto>)(obj))
+#else
+#define XSC_APPKIT_PROTOCOLS(...) , __VA_ARGS__
+#define XSC_DELEGATE_CAST(proto, obj) (obj)
+#endif
+
+@class XSCWindowController;
+
+@interface XSCPageNumberField : NSTextField
+@property (nonatomic, copy, nullable) void (^onFocusRequested)(void);
+@end
+
+@implementation XSCPageNumberField
+
+- (BOOL)mouseDownCanMoveWindow {
+    return NO;
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    if (!self.enabled) return;
+    BOOL wasEditing = (self.currentEditor != nil);
+    if (!wasEditing && self.onFocusRequested) {
+        self.onFocusRequested();
+    }
+    [super mouseDown:event];
+    if (!wasEditing && self.currentEditor) {
+        [self.currentEditor selectAll:nil];
+    }
+}
+
 @end
 
 @interface XSCWindow : NSWindow
-@property (nonatomic, weak, nullable) id<XSCKeyInterceptDelegate> keyDelegate;
-@end
-
-@implementation XSCWindow
-
-- (void)sendEvent:(NSEvent *)event {
-    if (event.type == NSEventTypeKeyDown) {
-        if (![self.firstResponder isKindOfClass:[NSTextView class]]) {
-            if ([self.keyDelegate handleDirectKeyEvent:event]) {
-                return;
-            }
-        }
-    }
-    [super sendEvent:event];
-}
-
+@property (nonatomic, weak, nullable) XSCWindowController *keyController;
 @end
 
 #pragma mark - Reader Window Controller
 
 @interface XSCWindowController : NSWindowController <
-    XSCReaderModelDelegate,
-    XSCKeyInterceptDelegate,
-    NSToolbarDelegate,
-    NSTableViewDataSource,
-    NSTableViewDelegate,
-    NSTextFieldDelegate
+    XSCReaderModelDelegate
+    XSC_APPKIT_PROTOCOLS(
+        NSWindowDelegate,
+        NSToolbarDelegate,
+        NSTableViewDataSource,
+        NSTableViewDelegate,
+        NSTextFieldDelegate
+    )
 >
 - (instancetype)initWithModel:(XSCReaderModel *)model;
+- (BOOL)handleDirectKeyEvent:(NSEvent *)event __attribute__((objc_direct));
 - (void)chooseBook:(nullable id)sender;
 - (void)turnLeft:(nullable id)sender;
 - (void)turnRight:(nullable id)sender;
@@ -166,6 +378,22 @@ static void XSCApplyAppIconAsync(BOOL useAlternate) {
 - (void)zoomIn:(nullable id)sender;
 - (void)zoomOut:(nullable id)sender;
 - (void)toggleSidebar:(nullable id)sender;
+@end
+
+@implementation XSCWindow
+
+- (void)sendEvent:(NSEvent *)event {
+    if (event.type == NSEventTypeKeyDown) {
+        if (![self.firstResponder isKindOfClass:[NSTextView class]]) {
+            XSCWindowController *controller = self.keyController;
+            if (controller && [controller handleDirectKeyEvent:event]) {
+                return;
+            }
+        }
+    }
+    [super sendEvent:event];
+}
+
 @end
 
 @implementation XSCWindowController {
@@ -186,9 +414,16 @@ static void XSCApplyAppIconAsync(BOOL useAlternate) {
     // Toolbar controls
     NSSegmentedControl *_directionSegment;
     NSSegmentedControl *_pageModeSegment;
-    NSTextField *_pageField;
+    NSStackView *_pageIndicatorContainer;
+    XSCPageNumberField *_pageField;
+    NSLayoutConstraint *_pageFieldWidthConstraint;
+    NSTextField *_pageTotalLabel;
     BOOL _isEditingPageJump;
     NSButton *_zoomLabelButton;
+
+    // Currently displayed pages (for Cmd-C page / spread copy)
+    XSCDecodedPage *_displayedLeftPage;
+    XSCDecodedPage *_displayedRightPage;
 
     NSString *_lastShownError;
 }
@@ -211,7 +446,8 @@ static void XSCApplyAppIconAsync(BOOL useAlternate) {
     self = [super initWithWindow:window];
     if (self) {
         _model = model;
-        window.keyDelegate = self;
+        window.delegate = XSC_DELEGATE_CAST(NSWindowDelegate, self);
+        window.keyController = self;
         [self buildContentHierarchy];
         [self buildToolbar];
         _model.delegate = self;
@@ -219,7 +455,19 @@ static void XSCApplyAppIconAsync(BOOL useAlternate) {
     return self;
 }
 
-- (void)buildContentHierarchy {
+#pragma mark - NSWindowDelegate (Full-Screen Auto-Hide Toolbar)
+
+- (NSApplicationPresentationOptions)window:(NSWindow *)window
+      willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)proposedOptions {
+    (void)window;
+    return proposedOptions
+        | NSApplicationPresentationFullScreen
+        | NSApplicationPresentationAutoHideMenuBar
+        | NSApplicationPresentationAutoHideDock
+        | NSApplicationPresentationAutoHideToolbar;
+}
+
+- (void)buildContentHierarchy __attribute__((objc_direct)) {
     NSView *root = self.window.contentView;
 
     // Sidebar table (150pt collapsible)
@@ -230,8 +478,8 @@ static void XSCApplyAppIconAsync(BOOL useAlternate) {
     _sidebarTable.allowsMultipleSelection = YES;
     _sidebarTable.allowsEmptySelection = YES;
     _sidebarTable.backgroundColor = [NSColor clearColor];
-    _sidebarTable.dataSource = self;
-    _sidebarTable.delegate = self;
+    _sidebarTable.dataSource = XSC_DELEGATE_CAST(NSTableViewDataSource, self);
+    _sidebarTable.delegate = XSC_DELEGATE_CAST(NSTableViewDelegate, self);
     NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"page"];
     col.resizingMask = NSTableColumnAutoresizingMask;
     [_sidebarTable addTableColumn:col];
@@ -265,6 +513,12 @@ static void XSCApplyAppIconAsync(BOOL useAlternate) {
     _canvas.onChooseBookRequested = ^{
         [weakSelf chooseBook:nil];
     };
+    _canvas.onCopyPageRequested = ^(XSCDecodedPage *page) {
+        [weakSelf copySinglePage:page];
+    };
+    _canvas.onCopySpreadRequested = ^{
+        [weakSelf copy:nil];
+    };
 
     [root addSubview:_sidebarScroll];
     [root addSubview:_sidebarDivider];
@@ -291,21 +545,21 @@ static void XSCApplyAppIconAsync(BOOL useAlternate) {
     ]];
 }
 
-- (void)buildToolbar {
+- (void)buildToolbar __attribute__((objc_direct)) {
     NSToolbar *toolbar = [[NSToolbar alloc] initWithIdentifier:kXSCToolbarID];
-    toolbar.delegate = self;
+    toolbar.delegate = XSC_DELEGATE_CAST(NSToolbarDelegate, self);
     toolbar.displayMode = NSToolbarDisplayModeIconOnly;
     toolbar.allowsUserCustomization = NO;
     self.window.toolbar = toolbar;
 }
 
-- (void)openBookURL:(NSURL *)url {
+- (void)openBookURL:(NSURL *)url __attribute__((objc_direct)) {
     [_model openURL:url];
 }
 
 #pragma mark - Direct Key Handling (Zero-Hop Fast Path)
 
-- (BOOL)handleDirectKeyEvent:(NSEvent *)event {
+- (BOOL)handleDirectKeyEvent:(NSEvent *)event __attribute__((objc_direct)) {
     NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
     NSString *chars = event.charactersIgnoringModifiers;
     if (chars.length == 0) return NO;
@@ -366,14 +620,29 @@ static void XSCApplyAppIconAsync(BOOL useAlternate) {
     if (menuItem.action == @selector(beginPageJump:)) {
         return (_model.book != nil && _model.book.pageCount > 0);
     }
+    if (menuItem.action == @selector(copy:)) {
+        return (_displayedLeftPage != nil || _displayedRightPage != nil);
+    }
     return YES;
 }
 
 #pragma mark - Actions
 
+- (void)copy:(id)sender {
+    (void)sender;
+    if (!_displayedLeftPage && !_displayedRightPage) return;
+    XSCCopyPagesToPasteboardAsync(_displayedLeftPage, _displayedRightPage);
+}
+
+- (void)copySinglePage:(XSCDecodedPage *)page __attribute__((objc_direct)) {
+    if (!page) return;
+    XSCCopyPagesToPasteboardAsync(page, nil);
+}
+
 - (void)chooseBook:(id)sender {
     (void)sender;
-    if (self.window.attachedSheet != nil) return;
+    NSWindow *win = self.window;
+    if (!win || win.attachedSheet != nil) return;
 
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.title = @"Open Comic Book";
@@ -391,9 +660,10 @@ static void XSCApplyAppIconAsync(BOOL useAlternate) {
     }
     panel.allowedContentTypes = types;
 
-    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
-        if (result == NSModalResponseOK && panel.URL) {
-            [self->_model openURL:panel.URL];
+    [panel beginSheetModalForWindow:win completionHandler:^(NSModalResponse result) {
+        NSURL *chosenURL = panel.URL;
+        if (result == NSModalResponseOK && chosenURL) {
+            [self->_model openURL:chosenURL];
         }
     }];
 }
@@ -487,28 +757,94 @@ static void XSCApplyAppIconAsync(BOOL useAlternate) {
 
 #pragma mark - Inline Page Jump Editor
 
-- (void)beginPageJump:(id)sender {
-    (void)sender;
-    if (_isEditingPageJump || !_model.book || _model.book.pageCount == 0) return;
-    _isEditingPageJump = YES;
-    _pageField.editable = YES;
-    _pageField.selectable = YES;
-    _pageField.bezeled = YES;
-    _pageField.drawsBackground = YES;
-    _pageField.stringValue = [NSString stringWithFormat:@"%lu",
-                              (unsigned long)(_model.currentIndex + 1)];
-    [self.window makeFirstResponder:_pageField];
-    [_pageField selectText:nil];
+- (NSString *)pageNumeratorText __attribute__((objc_direct)) {
+    XSCBook *book = _model.book;
+    if (!book || book.pageCount == 0) return @"";
+    NSUInteger start = _model.currentIndex + 1;
+    NSUInteger step = (_model.pageMode == XSCPageModeDouble) ? 2 : 1;
+    NSUInteger end = MIN(_model.currentIndex + step, book.pageCount);
+    if (start == end) {
+        return [NSString stringWithFormat:@"%lu", (unsigned long)start];
+    }
+    return [NSString stringWithFormat:@"%lu\u2013%lu", (unsigned long)start, (unsigned long)end];
 }
 
-- (void)endPageJumpEditing {
+- (void)updatePageFieldWidth __attribute__((objc_direct)) {
+    NSFont *font = _pageField.font;
+    if (!_pageField || !_pageFieldWidthConstraint || !font) return;
+    NSDictionary *attrs = @{NSFontAttributeName: font};
+    NSString *curText = _pageField.stringValue ?: @"";
+    CGFloat curW = ceil([curText sizeWithAttributes:attrs].width) + 4.0;
+    if (_isEditingPageJump) {
+        NSUInteger total = _model.book ? _model.book.pageCount : 0;
+        NSString *maxStr = [NSString stringWithFormat:@"%lu", (unsigned long)MAX(total, 100u)];
+        CGFloat editW = ceil([maxStr sizeWithAttributes:attrs].width) + 10.0;
+        _pageFieldWidthConstraint.constant = MAX(curW, editW);
+    } else {
+        _pageFieldWidthConstraint.constant = MAX(14.0, curW);
+    }
+}
+
+- (void)syncPageIndicatorFields __attribute__((objc_direct)) {
+    XSCBook *book = _model.book;
+    BOOL hasPages = (book != nil && book.pageCount > 0);
+    _pageIndicatorContainer.hidden = !hasPages;
+    _pageField.enabled = hasPages;
+    if (!hasPages) {
+        _pageField.stringValue = @"";
+        _pageTotalLabel.stringValue = @"";
+        return;
+    }
+    if (!_isEditingPageJump) {
+        _pageField.stringValue = [self pageNumeratorText];
+    }
+    _pageTotalLabel.stringValue = [NSString stringWithFormat:@"/ %lu", (unsigned long)book.pageCount];
+    [self updatePageFieldWidth];
+}
+
+- (void)preparePageFieldForEditing __attribute__((objc_direct)) {
+    if (!_model.book || _model.book.pageCount == 0) return;
+    _isEditingPageJump = YES;
+    _pageField.stringValue = [NSString stringWithFormat:@"%lu",
+                              (unsigned long)(_model.currentIndex + 1)];
+    [self updatePageFieldWidth];
+}
+
+- (void)beginPageJump:(id)sender {
+    (void)sender;
+    if (!_model.book || _model.book.pageCount == 0) return;
+    [self preparePageFieldForEditing];
+    [self.window makeFirstResponder:_pageField];
+    if (_pageField.currentEditor) {
+        [_pageField.currentEditor selectAll:nil];
+    } else {
+        [_pageField selectText:nil];
+    }
+}
+
+- (void)endPageJumpEditing __attribute__((objc_direct)) {
     _isEditingPageJump = NO;
-    _pageField.editable = NO;
-    _pageField.selectable = NO;
-    _pageField.bezeled = NO;
-    _pageField.drawsBackground = NO;
-    _pageField.stringValue = _model.pageIndicatorText;
-    [self.window makeFirstResponder:_canvas];
+    [self syncPageIndicatorFields];
+    NSResponder *fr = self.window.firstResponder;
+    if ([fr isKindOfClass:[NSTextView class]]
+        && [(NSTextView *)fr delegate] == (id)_pageField) {
+        [self.window makeFirstResponder:nil];
+    }
+}
+
+- (void)controlTextDidBeginEditing:(NSNotification *)obj {
+    if (obj.object == _pageField && !_isEditingPageJump) {
+        [self preparePageFieldForEditing];
+        if (_pageField.currentEditor) {
+            [_pageField.currentEditor selectAll:nil];
+        }
+    }
+}
+
+- (void)controlTextDidChange:(NSNotification *)obj {
+    if (obj.object == _pageField && _isEditingPageJump) {
+        [self updatePageFieldWidth];
+    }
 }
 
 - (BOOL)control:(NSControl *)control
@@ -528,6 +864,9 @@ doCommandBySelector:(SEL)commandSelector {
             [self endPageJumpEditing];
         } else {
             NSBeep();
+            if (_pageField.currentEditor) {
+                [_pageField.currentEditor selectAll:nil];
+            }
         }
         return YES;
     }
@@ -541,7 +880,8 @@ doCommandBySelector:(SEL)commandSelector {
 - (void)controlTextDidEndEditing:(NSNotification *)obj {
     (void)obj;
     if (_isEditingPageJump) {
-        [self endPageJumpEditing];
+        _isEditingPageJump = NO;
+        [self syncPageIndicatorFields];
     }
 }
 
@@ -554,6 +894,8 @@ doCommandBySelector:(SEL)commandSelector {
            isLoading:(BOOL)isLoading
           statusText:(NSString *)statusText {
     (void)model;
+    _displayedLeftPage = leftPage;
+    _displayedRightPage = rightPage;
     [_canvas displayLeftPage:leftPage
                    rightPage:rightPage
                 showEmptyCTA:showEmptyCTA
@@ -570,8 +912,8 @@ doCommandBySelector:(SEL)commandSelector {
 
     if (_isEditingPageJump && model.book.bookID != _lastSidebarBookID) {
         [self endPageJumpEditing];
-    } else if (!_isEditingPageJump) {
-        _pageField.stringValue = model.pageIndicatorText;
+    } else {
+        [self syncPageIndicatorFields];
     }
 
     uint64_t bookID = model.book ? model.book.bookID : 0;
@@ -589,20 +931,24 @@ doCommandBySelector:(SEL)commandSelector {
         [self syncSidebarSelection];
     }
 
-    if (model.errorMessage && ![model.errorMessage isEqualToString:_lastShownError]) {
-        _lastShownError = [model.errorMessage copy];
-        NSAlert *alert = [[NSAlert alloc] init];
-        alert.messageText = @"Couldn\u2019t Open Book";
-        alert.informativeText = model.errorMessage;
-        alert.alertStyle = NSAlertStyleWarning;
-        [alert addButtonWithTitle:@"OK"];
-        [alert beginSheetModalForWindow:self.window completionHandler:nil];
-    } else if (!model.errorMessage) {
+    NSString *errMsg = model.errorMessage;
+    NSWindow *win = self.window;
+    if (errMsg && ![errMsg isEqualToString:_lastShownError]) {
+        _lastShownError = [errMsg copy];
+        if (win) {
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.messageText = @"Couldn\u2019t Open Book";
+            alert.informativeText = errMsg;
+            alert.alertStyle = NSAlertStyleWarning;
+            [alert addButtonWithTitle:@"OK"];
+            [alert beginSheetModalForWindow:win completionHandler:nil];
+        }
+    } else if (!errMsg) {
         _lastShownError = nil;
     }
 }
 
-- (void)syncSidebarSelection {
+- (void)syncSidebarSelection __attribute__((objc_direct)) {
     if (!_model.book || _model.book.pageCount == 0) {
         _updatingSidebarSelection = YES;
         [_sidebarTable deselectAll:nil];
@@ -618,7 +964,7 @@ doCommandBySelector:(SEL)commandSelector {
     _updatingSidebarSelection = NO;
 }
 
-- (void)updateZoomLabelForMode:(XSCZoomMode)mode scale:(CGFloat)scale {
+- (void)updateZoomLabelForMode:(XSCZoomMode)mode scale:(CGFloat)scale __attribute__((objc_direct)) {
     if (!_zoomLabelButton) return;
     if (mode == XSCZoomModeFit) {
         _zoomLabelButton.title = @"Fit";
@@ -693,20 +1039,10 @@ doCommandBySelector:(SEL)commandSelector {
     NSToolbarItem *item = [[NSToolbarItem alloc] initWithItemIdentifier:itemIdentifier];
 
     if ([itemIdentifier isEqualToString:kToolbarSidebarID]) {
-        NSButton *btn = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"sidebar.left"
-                                                            accessibilityDescription:@"Sidebar"]
-                                           target:self
-                                           action:@selector(toggleSidebar:)];
-        btn.bezelStyle = NSBezelStyleTexturedRounded;
-        item.view = btn;
+        item.view = XSCMakeSymbolToolbarButton(@"sidebar.left", @"Sidebar", self, @selector(toggleSidebar:));
         item.toolTip = @"Toggle page sidebar";
     } else if ([itemIdentifier isEqualToString:kToolbarOpenID]) {
-        NSButton *btn = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"folder"
-                                                            accessibilityDescription:@"Open"]
-                                           target:self
-                                           action:@selector(chooseBook:)];
-        btn.bezelStyle = NSBezelStyleTexturedRounded;
-        item.view = btn;
+        item.view = XSCMakeSymbolToolbarButton(@"folder", @"Open", self, @selector(chooseBook:));
         item.toolTip = @"Open comic book";
     } else if ([itemIdentifier isEqualToString:kToolbarDirectionID]) {
         _directionSegment = [NSSegmentedControl segmentedControlWithLabels:@[@"LTR", @"RTL"]
@@ -721,36 +1057,64 @@ doCommandBySelector:(SEL)commandSelector {
                                     accessibilityDescription:@"Single Page"];
         NSImage *dbl = [NSImage imageWithSystemSymbolName:@"rectangle.split.2x1"
                                  accessibilityDescription:@"Double Page"];
-        _pageModeSegment = [NSSegmentedControl segmentedControlWithImages:@[single, dbl]
-                                                             trackingMode:NSSegmentSwitchTrackingSelectOne
-                                                                   target:self
-                                                                   action:@selector(pageModeSegmentChanged:)];
+        if (single && dbl) {
+            _pageModeSegment = [NSSegmentedControl segmentedControlWithImages:@[single, dbl]
+                                                                 trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                       target:self
+                                                                       action:@selector(pageModeSegmentChanged:)];
+        } else {
+            _pageModeSegment = [NSSegmentedControl segmentedControlWithLabels:@[@"1P", @"2P"]
+                                                                 trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                       target:self
+                                                                       action:@selector(pageModeSegmentChanged:)];
+        }
         _pageModeSegment.selectedSegment = 0;
         item.view = _pageModeSegment;
         item.toolTip = @"Page mode";
     } else if ([itemIdentifier isEqualToString:kToolbarPageIndicatorID]) {
-        _pageField = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 88, 22)];
-        _pageField.editable = NO;
-        _pageField.selectable = NO;
+        _pageField = [[XSCPageNumberField alloc] initWithFrame:NSZeroRect];
+        _pageField.translatesAutoresizingMaskIntoConstraints = NO;
+        _pageField.editable = YES;
+        _pageField.selectable = YES;
         _pageField.bezeled = NO;
         _pageField.drawsBackground = NO;
-        _pageField.alignment = NSTextAlignmentCenter;
+        _pageField.focusRingType = NSFocusRingTypeNone;
+        _pageField.alignment = NSTextAlignmentRight;
         _pageField.font = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightRegular];
         _pageField.placeholderString = @"";
-        _pageField.delegate = self;
-        NSClickGestureRecognizer *dblClick = [[NSClickGestureRecognizer alloc]
+        _pageField.usesSingleLineMode = YES;
+        _pageField.cell.scrollable = YES;
+        _pageField.delegate = XSC_DELEGATE_CAST(NSTextFieldDelegate, self);
+        __weak typeof(self) weakSelf = self;
+        _pageField.onFocusRequested = ^{
+            [weakSelf preparePageFieldForEditing];
+        };
+        _pageFieldWidthConstraint = [_pageField.widthAnchor constraintEqualToConstant:18.0];
+        _pageFieldWidthConstraint.active = YES;
+
+        _pageTotalLabel = [NSTextField labelWithString:@""];
+        _pageTotalLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _pageTotalLabel.font = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightRegular];
+        _pageTotalLabel.textColor = NSColor.secondaryLabelColor;
+        [_pageTotalLabel setContentHuggingPriority:NSLayoutPriorityRequired
+                                    forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [_pageTotalLabel setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                                  forOrientation:NSLayoutConstraintOrientationHorizontal];
+        NSClickGestureRecognizer *totalClick = [[NSClickGestureRecognizer alloc]
             initWithTarget:self action:@selector(beginPageJump:)];
-        dblClick.numberOfClicksRequired = 2;
-        [_pageField addGestureRecognizer:dblClick];
-        item.view = _pageField;
-        item.toolTip = @"Double-click or press \u21e7\u2318G to jump to page";
+        [_pageTotalLabel addGestureRecognizer:totalClick];
+
+        _pageIndicatorContainer = [NSStackView stackViewWithViews:@[_pageField, _pageTotalLabel]];
+        _pageIndicatorContainer.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        _pageIndicatorContainer.alignment = NSLayoutAttributeFirstBaseline;
+        _pageIndicatorContainer.spacing = 4.0;
+        _pageIndicatorContainer.edgeInsets = NSEdgeInsetsMake(0, 10, 0, 10);
+        _pageIndicatorContainer.hidden = YES;
+
+        item.view = _pageIndicatorContainer;
+        item.toolTip = @"Click page number or press \u21e7\u2318G to go to page";
     } else if ([itemIdentifier isEqualToString:kToolbarZoomOutID]) {
-        NSButton *btn = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"minus"
-                                                            accessibilityDescription:@"Zoom Out"]
-                                           target:self
-                                           action:@selector(zoomOut:)];
-        btn.bezelStyle = NSBezelStyleTexturedRounded;
-        item.view = btn;
+        item.view = XSCMakeSymbolToolbarButton(@"minus", @"Zoom Out", self, @selector(zoomOut:));
         item.toolTip = @"Zoom Out";
     } else if ([itemIdentifier isEqualToString:kToolbarZoomLabelID]) {
         _zoomLabelButton = [NSButton buttonWithTitle:@"Fit"
@@ -762,12 +1126,7 @@ doCommandBySelector:(SEL)commandSelector {
         item.view = _zoomLabelButton;
         item.toolTip = @"Toggle Fit / Actual Size";
     } else if ([itemIdentifier isEqualToString:kToolbarZoomInID]) {
-        NSButton *btn = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"plus"
-                                                            accessibilityDescription:@"Zoom In"]
-                                           target:self
-                                           action:@selector(zoomIn:)];
-        btn.bezelStyle = NSBezelStyleTexturedRounded;
-        item.view = btn;
+        item.view = XSCMakeSymbolToolbarButton(@"plus", @"Zoom In", self, @selector(zoomIn:));
         item.toolTip = @"Zoom In";
     }
     return item;
@@ -823,7 +1182,7 @@ doCommandBySelector:(SEL)commandSelector {
     return self;
 }
 
-- (NSButton *)checkboxWithTitle:(NSString *)title key:(NSString *)key action:(SEL)action {
+- (NSButton *)checkboxWithTitle:(NSString *)title key:(NSString *)key action:(SEL)action __attribute__((objc_direct)) {
     NSButton *btn = [NSButton checkboxWithTitle:title target:self action:action];
     btn.state = XSCPrefBool(key) ? NSControlStateValueOn : NSControlStateValueOff;
     return btn;
@@ -849,16 +1208,21 @@ doCommandBySelector:(SEL)commandSelector {
 
 #pragma mark - App Delegate & Main Menu
 
-@interface XSCAppDelegate : NSObject <NSApplicationDelegate>
+#if defined(XSC_COMPACT_PROTOCOLS) && XSC_COMPACT_PROTOCOLS
+@interface XSCAppDelegate : NSObject
+#else
+@interface XSCAppDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate>
+#endif
 @end
 
 @implementation XSCAppDelegate {
     XSCReaderModel *_model;
     XSCWindowController *_windowController;
     XSCPrefsController *_prefsController;
+    NSMenu *_openRecentMenu;
 }
 
-- (XSCReaderModel *)ensureModel {
+- (XSCReaderModel *)ensureModel __attribute__((objc_direct)) {
     if (!_model) {
         _model = [[XSCReaderModel alloc] init];
     }
@@ -867,9 +1231,10 @@ doCommandBySelector:(SEL)commandSelector {
 
 - (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
     (void)application;
-    if (urls.firstObject) {
+    NSURL *firstURL = urls.firstObject;
+    if (firstURL) {
         // Start archive open + page-1 decode IMMEDIATELY in parallel with window construction!
-        [[self ensureModel] openURL:urls.firstObject];
+        [[self ensureModel] openURL:firstURL];
     }
     if (_windowController) {
         [_windowController showWindow:nil];
@@ -915,6 +1280,68 @@ doCommandBySelector:(SEL)commandSelector {
     return YES;
 }
 
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    (void)notification;
+    [_model flushSavedState];
+}
+
+- (void)openRecentBook:(NSMenuItem *)sender {
+    NSURL *url = [sender.representedObject isKindOfClass:[NSURL class]]
+        ? (NSURL *)sender.representedObject
+        : nil;
+    if (!url) return;
+    [[self ensureModel] openURL:url];
+    if (_windowController) {
+        [_windowController showWindow:nil];
+    }
+}
+
+- (void)clearRecentBooks:(id)sender {
+    (void)sender;
+    [[self ensureModel] clearRecentBooks];
+    [[NSDocumentController sharedDocumentController] clearRecentDocuments:nil];
+}
+
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    if (menu != _openRecentMenu) return;
+    [menu removeAllItems];
+
+    NSArray<NSURL *> *recents = [[self ensureModel] recentBookURLs];
+    NSCountedSet<NSString *> *nameCounts = [NSCountedSet setWithCapacity:recents.count];
+    for (NSURL *url in recents) {
+        NSString *name = url.lastPathComponent ?: url.path ?: @"";
+        [nameCounts addObject:name];
+    }
+
+    for (NSURL *url in recents) {
+        NSString *name = url.lastPathComponent ?: url.path ?: @"Untitled";
+        NSString *title = name;
+        if ([nameCounts countForObject:name] > 1) {
+            NSString *parent = url.URLByDeletingLastPathComponent.lastPathComponent;
+            if (parent.length > 0 && ![parent isEqualToString:@"/"]) {
+                title = [NSString stringWithFormat:@"%@ \u2014 %@", name, parent];
+            }
+        }
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title
+                                                      action:@selector(openRecentBook:)
+                                               keyEquivalent:@""];
+        item.target = self;
+        item.representedObject = url;
+        item.enabled = YES;
+        [menu addItem:item];
+    }
+
+    if (recents.count > 0) {
+        [menu addItem:[NSMenuItem separatorItem]];
+    }
+    NSMenuItem *clearItem = [[NSMenuItem alloc] initWithTitle:@"Clear Menu"
+                                                       action:@selector(clearRecentBooks:)
+                                                keyEquivalent:@""];
+    clearItem.target = self;
+    clearItem.enabled = (recents.count > 0);
+    [menu addItem:clearItem];
+}
+
 - (void)chooseBook:(id)sender {
     if (_windowController) {
         [_windowController showWindow:nil];
@@ -930,7 +1357,7 @@ doCommandBySelector:(SEL)commandSelector {
     [_prefsController showWindow:nil];
 }
 
-- (void)buildMainMenu {
+- (void)buildMainMenu __attribute__((objc_direct)) {
     NSMenu *mainMenu = [[NSMenu alloc] init];
 
     // App menu
@@ -968,6 +1395,14 @@ doCommandBySelector:(SEL)commandSelector {
     [fileMenu addItemWithTitle:@"Open\u2026"
                         action:@selector(chooseBook:)
                  keyEquivalent:@"o"];
+    NSMenuItem *recentItem = [[NSMenuItem alloc] initWithTitle:@"Open Recent"
+                                                        action:nil
+                                                 keyEquivalent:@""];
+    _openRecentMenu = [[NSMenu alloc] initWithTitle:@"Open Recent"];
+    _openRecentMenu.delegate = XSC_DELEGATE_CAST(NSMenuDelegate, self);
+    _openRecentMenu.autoenablesItems = NO;
+    recentItem.submenu = _openRecentMenu;
+    [fileMenu addItem:recentItem];
     [fileMenu addItem:[NSMenuItem separatorItem]];
     [fileMenu addItemWithTitle:@"Close"
                         action:@selector(performClose:)
@@ -975,13 +1410,10 @@ doCommandBySelector:(SEL)commandSelector {
     fileItem.submenu = fileMenu;
     [mainMenu addItem:fileItem];
 
-    // Edit menu (enables Cut/Copy/Paste/Select All in page-jump text field)
+    // Edit menu
     NSMenuItem *editItem = [[NSMenuItem alloc] init];
     NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
-    [editMenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
     [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
-    [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
-    [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
     editItem.submenu = editMenu;
     [mainMenu addItem:editItem];
 
@@ -1008,9 +1440,9 @@ doCommandBySelector:(SEL)commandSelector {
     [readMenu addItemWithTitle:@"Toggle Page Mode"
                         action:@selector(togglePageMode:)
                  keyEquivalent:@"p"];
-    NSMenuItem *jumpItem = [readMenu addItemWithTitle:@"Jump to Page\u2026"
+    NSMenuItem *jumpItem = [readMenu addItemWithTitle:@"Go to Page\u2026"
                                                action:@selector(beginPageJump:)
-                                        keyEquivalent:@"G"];
+                                        keyEquivalent:@"g"];
     jumpItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
 
     [readMenu addItem:[NSMenuItem separatorItem]];
@@ -1036,6 +1468,11 @@ doCommandBySelector:(SEL)commandSelector {
                                                   action:@selector(toggleSidebar:)
                                            keyEquivalent:@"s"];
     sidebarItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    [viewMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *fsItem = [viewMenu addItemWithTitle:@"Enter Full Screen"
+                                             action:@selector(toggleFullScreen:)
+                                      keyEquivalent:@"f"];
+    fsItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
     viewItem.submenu = viewMenu;
     [mainMenu addItem:viewItem];
 
@@ -1064,7 +1501,7 @@ int main(int argc, const char *argv[]) {
         NSApplication *app = [NSApplication sharedApplication];
         app.activationPolicy = NSApplicationActivationPolicyRegular;
         XSCAppDelegate *delegate = [[XSCAppDelegate alloc] init];
-        app.delegate = delegate;
+        app.delegate = XSC_DELEGATE_CAST(NSApplicationDelegate, delegate);
         [app run];
     }
     return 0;

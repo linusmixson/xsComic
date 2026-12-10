@@ -37,6 +37,7 @@ typedef NS_ENUM(NSInteger, XSCArchiveErrorCode) {
 
 /// Immutable, thread-safe representation of an opened comic book (directory, CBZ, CBT, CBR, CB7).
 /// CBZ and CBT use zero-extraction random-access `pread`; CBR/CB7 use in-process `libarchive`.
+__attribute__((objc_direct_members))
 @interface XSCBook : NSObject
 
 @property (nonatomic, readonly) NSURL *sourceURL;
