@@ -145,32 +145,64 @@ if [[ "$TARGET_MODE" == "device" ]]; then
     xcrun dyld_info -validate_only "$EXECUTABLE"
 fi
 
-# Compile iOS AppIcon (universal 1024x1024 opaque RGB -> Assets.car + AppIcon*.png + CFBundleIcons)
-# Cached per target mode so incremental builds stay fast.
+# Compile iOS AppIcon (explicit iphone + ipad + ios-marketing 1024x1024 opaque RGB -> Assets.car + AppIcon*.png)
+# Including ios-marketing guarantees App Store Connect / TestFlight extracts the 1024x1024 store icon.
 ICON_CACHE="$OUT_DIR/icon-cache"
 ICON_SRC="$ROOT/Assets/Brand/xsComic-app-mark.png"
-if [[ ! -f "$ICON_CACHE/Assets.car" || "$ICON_SRC" -nt "$ICON_CACHE/Assets.car" ]]; then
+if [[ ! -f "$ICON_CACHE/Assets.car" || "$ICON_SRC" -nt "$ICON_CACHE/Assets.car" || "$0" -nt "$ICON_CACHE/Assets.car" ]]; then
     rm -rf "$ICON_CACHE"
     ICON_STAGE=$(mktemp -d "/tmp/xscomic-ios-icon.XXXXXX")
     mkdir -p "$ICON_STAGE/AppIcon.xcassets/AppIcon.appiconset" "$ICON_CACHE"
-    python3 - "$ICON_SRC" "$ICON_STAGE/AppIcon.xcassets/AppIcon.appiconset/AppIcon-1024.png" <<'PY'
-import sys
+    python3 - "$ICON_SRC" "$ICON_STAGE/AppIcon.xcassets/AppIcon.appiconset" <<'PY'
+import json, os, sys
 from PIL import Image
-im = Image.open(sys.argv[1]).convert("RGB")
-if im.size != (1024, 1024):
-    im = im.resize((1024, 1024), Image.LANCZOS)
-im.save(sys.argv[2], "PNG", optimize=True)
+
+src_path, dst_dir = sys.argv[1], sys.argv[2]
+base = Image.open(src_path).convert("RGB")
+if base.size != (1024, 1024):
+    base = base.resize((1024, 1024), Image.LANCZOS)
+
+specs = [
+    ("iphone", "20x20", "2x", 40),
+    ("iphone", "20x20", "3x", 60),
+    ("iphone", "29x29", "2x", 58),
+    ("iphone", "29x29", "3x", 87),
+    ("iphone", "40x40", "2x", 80),
+    ("iphone", "40x40", "3x", 120),
+    ("iphone", "60x60", "2x", 120),
+    ("iphone", "60x60", "3x", 180),
+    ("ipad", "20x20", "1x", 20),
+    ("ipad", "20x20", "2x", 40),
+    ("ipad", "29x29", "1x", 29),
+    ("ipad", "29x29", "2x", 58),
+    ("ipad", "40x40", "1x", 40),
+    ("ipad", "40x40", "2x", 80),
+    ("ipad", "76x76", "1x", 76),
+    ("ipad", "76x76", "2x", 152),
+    ("ipad", "83.5x83.5", "2x", 167),
+    ("ios-marketing", "1024x1024", "1x", 1024),
+]
+
+written = {}
+images = []
+for idiom, size_str, scale, px in specs:
+    fname = f"AppIcon-{px}.png"
+    if px not in written:
+        im = base if px == 1024 else base.resize((px, px), Image.LANCZOS)
+        im.save(os.path.join(dst_dir, fname), "PNG", optimize=True)
+        written[px] = fname
+    images.append({
+        "filename": fname,
+        "idiom": idiom,
+        "scale": scale,
+        "size": size_str,
+    })
+
+with open(os.path.join(dst_dir, "Contents.json"), "w") as f:
+    json.dump({"images": images, "info": {"author": "xcode", "version": 1}}, f, indent=2)
 PY
     cat > "$ICON_STAGE/AppIcon.xcassets/Contents.json" <<'JSON'
 {"info":{"author":"xcode","version":1}}
-JSON
-    cat > "$ICON_STAGE/AppIcon.xcassets/AppIcon.appiconset/Contents.json" <<'JSON'
-{
-  "images": [
-    {"filename":"AppIcon-1024.png","idiom":"universal","platform":"ios","size":"1024x1024"}
-  ],
-  "info":{"author":"xcode","version":1}
-}
 JSON
     xcrun actool "$ICON_STAGE/AppIcon.xcassets" \
         --compile "$ICON_CACHE" \
