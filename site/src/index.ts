@@ -164,6 +164,53 @@ const HTML = `<!doctype html>
 </html>
 `;
 
+const PRIVACY_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy Policy — xsComic</title>
+  <meta name="theme-color" content="#ffffff">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #ffffff;
+      color: #092346;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Helvetica, Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      line-height: 1.6;
+      padding: clamp(32px, 6vw, 72px) 24px;
+    }
+    main { max-width: 620px; margin: 0 auto; }
+    h1 { font-size: 28px; margin: 0 0 8px; letter-spacing: -0.02em; }
+    .sub { color: #5c6675; font-size: 14px; margin: 0 0 28px; }
+    h2 { font-size: 16px; margin: 24px 0 8px; }
+    p { margin: 0 0 14px; color: #243447; font-size: 15px; }
+    a { color: #092346; text-underline-offset: 3px; }
+    a:hover { color: #e62f27; }
+    .back { display: inline-block; margin-top: 24px; font-size: 14px; font-weight: 600; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>xsComic Privacy Policy</h1>
+    <p class="sub">Last updated: December 2026</p>
+    <h2>No Data Collection</h2>
+    <p>xsComic does not collect, store, transmit, or share any personal data, usage analytics, crash reports, advertising identifiers, or telemetry.</p>
+    <h2>Local-Only Processing</h2>
+    <p>All comic archives, image folders, cover thumbnails, reading positions, and preferences remain strictly on your device. xsComic makes no network connections.</p>
+    <h2>Permissions</h2>
+    <p>When you choose to save a shared page to your Photos library on iOS or iPadOS, xsComic requests add-only Photos access solely to write that image.</p>
+    <h2>Contact</h2>
+    <p>Questions or issues can be reported at <a href="${RELEASE.githubUrl}/issues">${RELEASE.githubUrl}/issues</a>.</p>
+    <a class="back" href="/">&larr; Back to xsComic</a>
+  </main>
+</body>
+</html>
+`;
+
 const DOWNLOADS: Record<string, { key: string; contentType: string; downloadName: string }> = {
   [`/download/${RELEASE.filename}`]: {
     key: RELEASE.filename,
@@ -201,6 +248,16 @@ export default {
 
     if (url.pathname === "/" || url.pathname === "/index.html") {
       return new Response(request.method === "HEAD" ? null : HTML, {
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "public, max-age=300",
+          ...SECURITY_HEADERS,
+        },
+      });
+    }
+
+    if (url.pathname === "/privacy" || url.pathname === "/privacy/" || url.pathname === "/privacy.html") {
+      return new Response(request.method === "HEAD" ? null : PRIVACY_HTML, {
         headers: {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "public, max-age=300",
